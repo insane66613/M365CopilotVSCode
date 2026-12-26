@@ -7,6 +7,7 @@ import type { AccountKind } from "@m365copilot/core";
 import { ext } from "./api";
 import type { HardResetReport } from "./hardReset";
 import type { RefreshState, SyncState } from "./storage";
+import type {ObservedModelGroup} from "./detectedModels";
 
 /** Lo que el popup necesita para explicar en una pantalla qué está pasando. */
 export interface RefreshStatus {
@@ -40,6 +41,8 @@ export interface MessageMap {
       rejected: boolean;
       expiresInMinutes: number | null;
       capturedAt: string | null;
+      modelDiscovery: ObservedModelGroup[];
+      modelDiscoverySource?:"live"|"cached"|null;
     } | null;
   };
   PROFILE_UPDATED: { request: any; response: { status: "ok" } };

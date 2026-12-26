@@ -4,10 +4,10 @@ import { isEncryptedToken } from "../index";
 import { describeProfile, foreignAudience, type CopilotProfile } from "./profile";
 import {
   combineMenus,
-  parseModelMenu,
+  parseModelMenus,
   parseToneSelector,
   prettyTone,
-  type ModelEntry,
+  type ModelEntry, type ParsedModelMenu, type ModelMenuGroup,
 } from "./modelCatalog";
 import { RunawayRepetitionGuard } from "./repetitionGuard";
 import { bizChatLocale, formatMoment, t } from "./i18n";
@@ -141,7 +141,70 @@ const IDLE_TIMEOUT_MS = 90_000;
  * garbage frame repeating, never idle for more than a second at a time). */
 const MAX_TURN_MS = 5 * 60_000;
 
+/** Bounded, content-free observations, not authoritative backend identity or billing. */
+export interface NativeTurnDiagnostics {
+  readonly scenario: string;
+  readonly origins: readonly string[];
+  readonly serviceVersion: string | null;
+  readonly conversation: { readonly used: number; readonly max: number; readonly longDocSummaries: number | null } | null;
+  readonly stream: { readonly firstTextMs: number | null; readonly textEvents: number; readonly receivedChars: number;
+    readonly maxGapMs: number | null; readonly stallEvents: number } | null;
+}
+const NATIVE_SCENARIOS = new Set(["OfficeWebIncludedCopilot", "OfficeWebPaidCopilot", "OfficeWebPremiumConsumerCopilot"]);
+export function normalizeNativeScenario(value: unknown): string {
+  return typeof value === "string" && NATIVE_SCENARIOS.has(value) ? value : "unknown";
+}
+const NATIVE_ORIGINS = new Set(["officeweb", "DeepLeo", "TuringBot", "BotConnection", "EarlyProgress",
+  "SuggestionsProviderService", "ExtensibleHintGenerator", "CreateFileExecutor"]);
+const nativeCount = (n: unknown, max = 1_000_000_000): n is number =>
+  typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && n <= max;
+const nativeObject = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : null;
+
+/** Drop arbitrary metadata: only verified origin labels, numeric version, and bounded counters. */
+export function normalizeNativeTurnDiagnostics(value: unknown): NativeTurnDiagnostics | null {
+  const d = nativeObject(value);
+  if (!d) return null;
+  const scenario = normalizeNativeScenario(d.scenario);
+  const origins = Array.isArray(d.origins)
+    ? [...new Set(d.origins.slice(0,32).filter((v): v is string => typeof v === "string" && NATIVE_ORIGINS.has(v)))].sort()
+    : [];
+  const serviceVersion = typeof d.serviceVersion === "string" && /^\d{1,8}(?:\.\d{1,8}){1,5}$/.test(d.serviceVersion)
+    ? d.serviceVersion : null;
+  const c = nativeObject(d.conversation);
+  const conversation = c && nativeCount(c.used,1_000_000) && nativeCount(c.max,1_000_000) && c.max > 0
+    ? { used:c.used, max:c.max, longDocSummaries:nativeCount(c.longDocSummaries,1_000_000) ? c.longDocSummaries : null } : null;
+  const s = nativeObject(d.stream);
+  const stream = s && nativeCount(s.textEvents) && nativeCount(s.receivedChars) && nativeCount(s.stallEvents) &&
+    s.stallEvents <= Math.max(0,s.textEvents-1) &&
+    (s.textEvents ? nativeCount(s.firstTextMs) : s.firstTextMs === null) &&
+    (s.textEvents > 1 ? nativeCount(s.maxGapMs) : s.maxGapMs === null)
+    ? { firstTextMs:s.firstTextMs as number|null,textEvents:s.textEvents,receivedChars:s.receivedChars,
+      maxGapMs:s.maxGapMs as number|null,stallEvents:s.stallEvents } : null;
+  return {scenario,origins,serviceVersion,conversation,stream};
+}
+
+export interface QuotaObservation {
+  /** Known provider counters only; missing is unknown, not unlimited or zero. */
+  readonly accountDaily: number | null;
+  readonly modelAllowances: Readonly<Record<string, number>>;
+  readonly scenario: string;
+  readonly observedAt: number;
+  readonly diagnostics?: NativeTurnDiagnostics | null;
+}
+const KNOWN_MODEL_ALLOWANCE_KEYS = new Set([
+  "ClaudeOpusQueryDaily", "ClaudeOpusQuery75",
+  "ClaudeSonnet55QueryDaily", "ClaudeSonnet55QueryWeekly",
+  "GPT61SolQueryDaily", "GPT61SolQueryWeekly",
+  "GPT62SolQueryDaily", "GPT62SolQueryWeekly",
+  "GPT61SolQueryDailyWord", "GPT61SolQueryWeeklyWord",
+  "GPT62SolQueryDailyWord", "GPT62SolQueryWeeklyWord", "DeepResearch",
+  "GPT63AstraQueryDaily", "GPT63AstraQueryWeekly",
+]);
+
 export interface StreamCallbacks {
+  /** Observed final allowance counters (not quota entitlement or reset proof). */
+  onQuotaObservation?: (observation: QuotaObservation) => void;
   /** Incremental assistant text. */
   onText: (delta: string) => void;
   /** Opt-in authoritative turn text. Replacements include earlier messages in
@@ -445,9 +508,12 @@ export class CopilotQuotaExhaustedError extends CopilotClientError {
   readonly tone: string | null;
   readonly serverMessage: string;
   readonly window: QuotaWindow;
+  readonly scope: "account" | "model" | "unknown";
+  readonly resetSource = "estimated" as const;
   /** When the allowance refills (epoch ms): midnight UTC, the weekly one on Monday. */
   readonly resetsAt: number;
-  constructor(tone: string | null, serverMessage: string, window: QuotaWindow, resetsAt: number) {
+  constructor(tone: string | null, serverMessage: string, window: QuotaWindow, resetsAt: number,
+    scope: "account" | "model" | "unknown" = tone ? "model" : "unknown") {
     super(
       t(
         window === "week" ? "client.error.quotaWeek" : "client.error.quotaDay",
@@ -459,6 +525,7 @@ export class CopilotQuotaExhaustedError extends CopilotClientError {
     this.serverMessage = serverMessage;
     this.window = window;
     this.resetsAt = resetsAt;
+    this.scope = scope;
   }
 }
 
@@ -537,8 +604,16 @@ export function serviceResultError(
     );
   }
   if (result.value === "OutOfCredits") {
+    if (result.errorCode === "TotalTurnDailyQuotaExhausted")
+      return new CopilotQuotaExhaustedError(null, message, "day", quotaResetAt("day", now), "account");
     const window = quotaWindowOf(message);
     return new CopilotQuotaExhaustedError(tone, message, window, quotaResetAt(window, now));
+  }
+  if (
+    result.errorCode === "ClaudeUnavailableForLicense" ||
+    result.errorCode === "PremiumModelUnavailableForLicense"
+  ) {
+    return new CopilotLicenseError(result.errorCode, message);
   }
   if (result.errorCode === "InvalidCopilotLicense" || result.value === "InvalidCopilotLicense") {
     // On the paid scenario it is about the model the turn needed it for.
@@ -570,6 +645,31 @@ export class TurnSummary {
   turnState: string | undefined;
   scenario = INCLUDED_SCENARIO;
   chars = 0;
+  private conversationCounters: NativeTurnDiagnostics["conversation"] = null;
+  private textEvents = 0;
+  private receivedChars = 0;
+  private firstTextMs: number | null = null;
+  private lastTextAt: number | null = null;
+  private maxGapMs: number | null = null;
+  private stallEvents = 0;
+  private readonly startedAt: number;
+  constructor(startedAt = performance.now()) { this.startedAt = startedAt; }
+
+  /** Local accepted text-event telemetry, independent of downstream buffering.
+   * Stalls are gaps of at least one second, not provider-reported token rates. */
+  noteText(chars: number, at = performance.now()): void {
+    if (!nativeCount(chars) || chars === 0 || !Number.isFinite(at) ||
+        at < this.startedAt || (this.lastTextAt !== null && at < this.lastTextAt)) return;
+    this.firstTextMs ??= Math.round(at-this.startedAt);
+    if (this.lastTextAt !== null) {
+      const gap = Math.round(at-this.lastTextAt);
+      this.maxGapMs = Math.max(this.maxGapMs ?? 0,gap);
+      if (gap >= 1000) this.stallEvents++;
+    }
+    this.lastTextAt = at;
+    this.textEvents++;
+    this.receivedChars += chars;
+  }
 
   /** One `arguments[]` entry of an update, or a stream item. */
   observe(payload: Record<string, unknown>): void {
@@ -578,7 +678,12 @@ export class TurnSummary {
       const record = throttling as Record<string, unknown>;
       const used = record.numUserMessagesInConversation;
       const max = record.maxNumUserMessagesInConversation;
-      if (typeof used === "number" && typeof max === "number") this.conversation = `${used}/${max}`;
+      // Partial/invalid throttling updates do not erase the last complete observed pair.
+      if (nativeCount(used,1_000_000) && nativeCount(max,1_000_000) && max > 0) {
+        this.conversationCounters = {used,max,longDocSummaries:nativeCount(record.numLongDocSummaryUserMessagesInConversation,1_000_000)
+          ? record.numLongDocSummaryUserMessagesInConversation : null};
+        this.conversation = `${used}/${max}`;
+      }
       const metering = record.metering;
       if (metering && typeof metering === "object") {
         for (const [key, value] of Object.entries(metering as Record<string, unknown>)) {
@@ -586,7 +691,16 @@ export class TurnSummary {
             value && typeof value === "object"
               ? (value as { remainingAllowance?: unknown }).remainingAllowance
               : undefined;
-          if (typeof left === "number") this.metering.set(key, left);
+          // Normalize observed counts only. A missing counter is not zero,
+          // and malformed newer observations must not retain a stale count.
+          if (!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(key)) continue;
+          if (typeof left === "number" && Number.isSafeInteger(left) &&
+              left >= 0 && left <= 1_000_000) {
+            if (this.metering.has(key) || this.metering.size < 32)
+              this.metering.set(key, left);
+          } else {
+            this.metering.delete(key);
+          }
         }
       }
     }
@@ -628,6 +742,21 @@ export class TurnSummary {
         Math.max(score, this.scores.get(component) ?? Number.NEGATIVE_INFINITY),
       );
     }
+  }
+
+  quotaObservation(observedAt = Date.now()): QuotaObservation {
+    const modelAllowances = Object.fromEntries([...this.metering].filter(([key]) => KNOWN_MODEL_ALLOWANCE_KEYS.has(key)));
+    return {
+      accountDaily: this.metering.get("TotalTurnUsageDaily") ?? null,
+      modelAllowances,
+      scenario: normalizeNativeScenario(this.scenario),
+      observedAt,
+      diagnostics: normalizeNativeTurnDiagnostics({
+        scenario:this.scenario,origins:[...this.origins],serviceVersion:this.result?.serviceVersion,
+        conversation:this.conversationCounters,stream:{firstTextMs:this.firstTextMs,textEvents:this.textEvents,
+          receivedChars:this.receivedChars,maxGapMs:this.maxGapMs,stallEvents:this.stallEvents},
+      }),
+    };
   }
 
   /** The one line the trace shows at the end of the turn. */
@@ -690,8 +819,9 @@ function remoteWorkOf(message: Record<string, unknown>): string | null {
 export type ModelOutcomeListener = (
   tone: string,
   available: boolean,
-  reason?: string,
-  until?: number,
+  reason: string | undefined,
+  until: number | undefined,
+  profile: CopilotProfile,
 ) => void;
 let modelOutcomeListener: ModelOutcomeListener | undefined;
 
@@ -954,6 +1084,7 @@ export async function streamCopilotTurn(options: {
   // invocation was ever sent (no upstream operation exists to confirm); any
   // other close rejects it as unconfirmed.
   let normalCompletion = false;
+  let awaitingNormalEnd = false;
   let awaitingErrorEnd = false;
   let confirmedErrorEnd = false;
   let invocationSent = false;
@@ -1118,7 +1249,7 @@ export async function streamCopilotTurn(options: {
   let settled = false;
   let idleTimer: NodeJS.Timeout | undefined;
   let handshakeDone = false;
-  /** The server sent its final frame (stream item, completion or close): nothing left to stop. */
+  /** The transaction reached a terminal frame or explicit refusal: nothing left to stop. */
   let serverEnded = false;
   /** We sent the stop frame and are waiting for the server's ack to close. */
   let stopSent = false;
@@ -1168,7 +1299,7 @@ export async function streamCopilotTurn(options: {
       // close. hardCancelTransport terminates it.
       if (hardCancelRequested) return;
       try {
-        if (awaitingErrorEnd) {
+        if (awaitingErrorEnd || awaitingNormalEnd) {
           // Keep reading for the correlated completion. A timeout can only
           // terminate the socket, never certify an upstream teardown.
           stopTimer = setTimeout(() => ws.terminate(), 1000);
@@ -1227,20 +1358,22 @@ export async function streamCopilotTurn(options: {
       if (error instanceof CopilotAuthError && error.statusCode === 401)
         tokenRejectedListener?.(profile.accessToken);
       if (error instanceof CopilotModelUnavailableError)
-        modelOutcomeListener?.(error.tone, false, error.serverReply);
+        modelOutcomeListener?.(error.tone, false, error.serverReply, undefined, profile);
       if (error instanceof CopilotQuotaExhaustedError && error.tone) {
         modelOutcomeListener?.(
           error.tone,
           false,
           error.serverMessage || error.message,
           error.resetsAt,
+          profile,
         );
       }
       if (error instanceof CopilotThrottledError) {
         log(t("log.throttled", error.errorCode, formatMoment(error.until)));
-        noteThrottled();
+        noteThrottled(Date.now(), profile);
       }
       summary.chars = totalEmittedChars;
+      try { callbacks.onQuotaObservation?.(summary.quotaObservation()); } catch { /* telemetry must not change turn outcome */ }
       debug(scope, `turn summary: ${summary.line()}`, () => summary.toJSON());
       cleanup(!serverEnded);
       // Round-11 C1: no chat invocation ever left on this transport, so no
@@ -1303,6 +1436,7 @@ export async function streamCopilotTurn(options: {
         return;
       }
       firstTextAt ??= Date.now();
+      summary.noteText(text.length);
       if (snapshot !== undefined) callbacks.onTextSnapshot!(snapshot);
       else {
         allEmittedText += text;
@@ -1324,11 +1458,12 @@ export async function streamCopilotTurn(options: {
       }));
       if (totalEmittedChars === 0) log(t("log.turnEmpty"));
       else {
-        if (tone) modelOutcomeListener?.(tone, true);
+        if (tone) modelOutcomeListener?.(tone, true, undefined, undefined, profile);
         // An answer: whatever throttle there was has lifted.
-        noteServed();
+        noteServed(profile);
       }
       summary.chars = totalEmittedChars;
+      try { callbacks.onQuotaObservation?.(summary.quotaObservation()); } catch { /* telemetry must not change turn outcome */ }
       debug(scope, `turn summary: ${summary.line()}`, () => summary.toJSON());
       cleanup(early);
       callbacks.onDone?.();
@@ -1505,7 +1640,12 @@ export async function streamCopilotTurn(options: {
           `← frame #${framesIn} ${describeFrame(frame)} (${chunk.length} chars) ${since()}`,
           chunk,
         );
-        if (frame.type === 2 || frame.type === 3 || frame.type === 7) serverEnded = true;
+        // StreamItems are not terminal merely because they are type 2.
+        // Ignore explicitly foreign stream frames before they can emit text,
+        // affect quota observations or terminate this invocation.
+        if (handshakeDone && (frame.type === 2 || (frame.type === 1 && frame.invocationId !== undefined)) &&
+            frame.invocationId !== invocationId) continue;
+        if (handshakeDone && frame.type === 3 && frame.invocationId === invocationId) serverEnded = true;
 
         // Our side already ended the turn. After a stop, only the completion
         // of OUR stop invocation is the ack (round-10 C2): a stale or foreign
@@ -1533,6 +1673,11 @@ export async function streamCopilotTurn(options: {
         // value rejects teardown too (the same convention handleFrame
         // already applies to the chat result channel).
         if (settled) {
+          if (awaitingNormalEnd && frame.type === 3 && frame.invocationId === invocationId) {
+            awaitingNormalEnd = false;
+            normalCompletion = !("error" in frame);
+            ws.close();
+          }
           if (awaitingErrorEnd && frame.type === 3 && frame.invocationId === invocationId) {
             awaitingErrorEnd = false;
             confirmedErrorEnd = !("error" in frame) && !("result" in frame);
@@ -1686,19 +1831,25 @@ export async function streamCopilotTurn(options: {
               emit(text, true);
             }
           },
-          // Round-11 C1: the server's final completion frame (a completion
-          // or Close frame for the chat invocation, or its EndOfRequest
-          // marker) ended the turn normally. A socket close after this
-          // resolves teardown; one without it never does.
-          onComplete: () => {
-            normalCompletion = true;
+          // Answer completion and upstream teardown are separate. A bare
+          // Close or no-id completion may deliver accumulated text, but
+          // only exact terminal correlation confirms teardown.
+          onComplete: (confirmed, waitForCompletion = false) => {
+            normalCompletion = confirmed;
+            serverEnded = confirmed;
+            awaitingNormalEnd = waitForCompletion;
             succeed();
           },
+          onEarlyComplete: () => succeed(true),
           onError: fail,
           onRejected: rejected,
           onServiceResult: (result) => {
             const known = serviceResultError(result, tone, Date.now(), selector?.paid ?? false);
             if (known) {
+              if (known instanceof CopilotLicenseError && result.value === "ForbiddenRequest" &&
+                  frame.type === 2 && frame.invocationId === invocationId && invocationSent && !stopSent) {
+                awaitingErrorEnd = true;
+              }
               debug(scope, `the service did not run the turn: ${known.constructor.name}`, result);
               fail(known);
               return;
@@ -1784,7 +1935,8 @@ export async function streamCopilotTurn(options: {
 interface FrameHandlers {
   /** `messageId` is present only for snapshot text (`isDelta === false`); deltas carry none. */
   emitText: (text: string, isDelta: boolean, messageId?: string) => void;
-  onComplete: () => void;
+  onComplete: (confirmed: boolean, waitForCompletion?: boolean) => void;
+  onEarlyComplete: () => void;
   onError: (error: Error) => void;
   /** The service turned the turn down; `reason` is its own words. */
   onRejected: (error: CopilotClientError, reason: string) => void;
@@ -1894,16 +2046,16 @@ function handleFrame(
   }
   // Close frame.
   if (type === 7) {
-    if (frame.error) h.onRejected(new CopilotClientError(String(frame.error)), String(frame.error));
-    else h.onComplete();
+    if ("error" in frame) h.onRejected(new CopilotClientError(String(frame.error)), String(frame.error));
+    else h.onComplete(false);
     return;
   }
   // Completion of our StreamInvocation.
   if (type === 3) {
     if (frame.invocationId === invocationId || frame.invocationId === undefined) {
-      if (frame.error)
+      if ("error" in frame)
         h.onRejected(new CopilotClientError(String(frame.error)), String(frame.error));
-      else h.onComplete();
+      else h.onComplete(frame.invocationId === invocationId);
     }
     return;
   }
@@ -1950,7 +2102,14 @@ function handleFrame(
       for (const m of messages) {
         const outcome = consumeBotMessage(m, mode, h);
         if (outcome === "end") {
-          h.onComplete();
+          // The connection-scoped update can mark the answer complete but
+          // cannot certify teardown without the chat invocation ID.
+          const correlated = frame.invocationId === invocationId;
+          h.onComplete(correlated, !correlated);
+          return;
+        }
+        if (outcome === "early") {
+          h.onEarlyComplete();
           return;
         }
         if (outcome === "filtered") {
@@ -1967,7 +2126,7 @@ function consumeBotMessage(
   m: unknown,
   mode: TurnMode,
   h: FrameHandlers,
-): "text" | "end" | "filtered" | "skip" {
+): "text" | "end" | "early" | "filtered" | "skip" {
   if (!m || typeof m !== "object") return "skip";
   const msg = m as Record<string, unknown>;
   if (msg.author !== "bot") return "skip";
@@ -1986,8 +2145,8 @@ function consumeBotMessage(
 
   // End marker. A web turn sends its search cards (`RenderCardRequest`)
   // while the answer is still coming, so there only EndOfRequest ends it.
-  if (messageType === "EndOfRequest" || (messageType === "RenderCardRequest" && mode === "tools"))
-    return "end";
+  if (messageType === "EndOfRequest") return "end";
+  if (messageType === "RenderCardRequest" && mode === "tools") return "early";
 
   // Control/meta frames (Progress, InternalSearchQuery, etc.) carry a
   // messageType and no user-facing prose — skip them.
@@ -2645,7 +2804,21 @@ const MODEL_MENU_TIMEOUT_MS = 10_000;
  * leaves just the included one. Throws when there is no menu; the caller keeps
  * the last one.
  */
+export interface ModelMenuObservation {
+  readonly source: "getgptlist";
+  readonly scenario: string;
+  readonly status: "success" | "empty" | "failed" | "not_applicable";
+  readonly observedAt: number;
+  readonly selectors: readonly string[];
+  readonly menus?: readonly ModelMenuGroup[];
+}
+export interface ModelMenuObservations {
+  readonly included: ModelMenuObservation;
+  readonly paid: ModelMenuObservation;
+}
+
 export async function fetchModelMenu(options: {
+  onObservations?: (observations: ModelMenuObservations) => void;
   profile: CopilotProfile;
   /** Like {@link streamCopilotTurn}'s: the tests' local mock. */
   endpointBase?: string;
@@ -2657,7 +2830,7 @@ export async function fetchModelMenu(options: {
   const menuFor = async (scenario: {
     scenario: string;
     licenseType?: string;
-  }): Promise<ModelEntry[]> => {
+  }): Promise<ParsedModelMenu> => {
     const params = new URLSearchParams({ request: "{}" });
     if (scenario.licenseType) params.set("licenseType", scenario.licenseType);
     const url = `${baseUrl}?${params.toString()}`;
@@ -2677,31 +2850,38 @@ export async function fetchModelMenu(options: {
     debug("models", `← getgptlist ${response.status} (${Date.now() - startedAt} ms)`);
     if (!response.ok)
       throw describeUpgradeFailure(response.status, response.statusText, profile.accessToken);
-    let menu: ModelEntry[] | null = null;
+    let menu: ParsedModelMenu | null = null;
     try {
-      menu = parseModelMenu(JSON.parse(body));
+      menu = parseModelMenus(JSON.parse(body));
     } catch {
       /* not JSON: reported below */
     }
     if (!menu) throw new CopilotClientError(`getgptlist: no model menu (${truncate(body, 200)})`);
-    debug("models", `model menu (${scenario.scenario}): ${menu.length} models`, menu);
+    debug("models", `model menu (${scenario.scenario}): ${menu.entries.length} models`, menu);
     return menu;
   };
   const included = scenarioFor(profile, false);
   const paid = scenarioFor(profile, true);
-  const [includedMenu, paidMenu] = await Promise.all([
+  const sameScenario = paid.scenario === included.scenario && paid.licenseType === included.licenseType;
+  const [includedMenu, paidMenu] = await Promise.allSettled([
     menuFor(included),
-    paid.scenario === included.scenario && paid.licenseType === included.licenseType
-      ? null
-      : menuFor(paid).catch((error: unknown) => {
-          debug(
-            "models",
-            `paid menu not loaded: ${error instanceof Error ? error.message : error}`,
-          );
-          return null;
-        }),
+    sameScenario ? Promise.resolve(null) : menuFor(paid),
   ]);
-  return combineMenus(includedMenu, paidMenu);
+  const observation = (scenario: string, outcome: PromiseSettledResult<ParsedModelMenu | null>): ModelMenuObservation => ({
+    source: "getgptlist", scenario, observedAt: Date.now(),
+    status: outcome.status === "rejected" ? "failed" :
+      outcome.value === null ? "not_applicable" : outcome.value.menus.some(menu=>menu.selectors.length>0) ? "success" : "empty",
+    selectors: outcome.status === "fulfilled" ? (outcome.value?.entries ?? []).map(entry => entry.tone) : [],
+    ...(outcome.status==="fulfilled"&&outcome.value?{menus:outcome.value.menus}:{}),
+  });
+  options.onObservations?.({
+    included: observation(included.scenario, includedMenu),
+    paid: observation(paid.scenario, paidMenu),
+  });
+  // Preserve admission policy: a paid menu is not a substitute for a failed
+  // included lookup. Keep observation provenance independent of routing.
+  if (includedMenu.status === "rejected") throw includedMenu.reason;
+  return combineMenus(includedMenu.value.entries, paidMenu.status === "fulfilled" ? paidMenu.value?.entries??null : null);
 }
 
 /**

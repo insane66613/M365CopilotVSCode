@@ -71,6 +71,7 @@ import {
   parseToneSelector,
   parseCustomModels,
   parseModelMenu,
+  parseSecondaryModelDiscovery,
   prettyTone,
   unannounced,
   describeProfile,
@@ -1542,7 +1543,7 @@ function startMockServer(
           if (frame.target === "chat") {
             // Verify the prompt we sent round-tripped.
             assert.equal(frame.arguments[0].message.text, "PROMPT");
-            setTimeout(() => streamReply(socket, ring), 5);
+            setTimeout(() => streamReply(socket, ring, frame.invocationId), 5);
           }
         }
       });
@@ -1554,11 +1555,12 @@ function botUpdate(messages: unknown[]) {
   return JSON.stringify({ type: 1, target: "update", arguments: [{ messages }] }) + RS;
 }
 
-function streamReply(socket: import("ws").WebSocket, ring: Ring) {
+function streamReply(socket: import("ws").WebSocket, ring: Ring, invocationId: string) {
   if (ring === "snapshot") {
     socket.send(botUpdate([{ author: "bot", text: "Hola" }]));
     socket.send(botUpdate([{ author: "bot", text: "Hola, mundo" }]));
     socket.send(botUpdate([{ author: "bot", messageType: "EndOfRequest" }]));
+    socket.send(JSON.stringify({ type: 3, invocationId }) + RS);
   } else {
     // delta mode: writeAtCursor increments, plus a control snapshot that
     // must NOT double-count, then completion frame type 3.
@@ -1569,7 +1571,7 @@ function streamReply(socket: import("ws").WebSocket, ring: Ring) {
       JSON.stringify({ type: 1, target: "update", arguments: [{ writeAtCursor: ", mundo" }] }) + RS,
     );
     socket.send(botUpdate([{ author: "bot", text: "Hola, mundo" }])); // snapshot ignored in delta mode
-    socket.send(JSON.stringify({ type: 3, invocationId: "0" }) + RS); // completion
+    socket.send(JSON.stringify({ type: 3, invocationId }) + RS); // completion
   }
 }
 
@@ -1671,7 +1673,7 @@ function start429ThenOkServer(
           }
           if (frame.target === "chat") {
             onChat?.(frame.arguments[0] as Record<string, unknown>);
-            setTimeout(() => streamReply(socket, ring), 5);
+            setTimeout(() => streamReply(socket, ring, frame.invocationId), 5);
           }
         }
       });
@@ -1907,11 +1909,11 @@ async function testModelAvailability() {
     // Throttling says nothing about the model: its own error (here a completion
     // frame that says so in words), nothing flagged.
     await assert.rejects(turn("Gpt_Throttled"), CopilotThrottledError);
-    assert.ok(accountThrottledUntil() !== undefined, "las peticiones automáticas esperan");
+    assert.ok(accountThrottledUntil(Date.now(), makeProfile(server.port)) !== undefined, "las peticiones automáticas esperan");
     // Auto is never "unavailable": it sends `magic`, and a canned reply there is just the answer.
     assert.equal(await turn(null), "Sorry, I can’t help with that.");
     assert.equal(server.tones.at(-1), "magic");
-    assert.equal(accountThrottledUntil(), undefined, "una respuesta levanta el throttling");
+    assert.equal(accountThrottledUntil(Date.now(), makeProfile(server.port)), undefined, "una respuesta levanta el throttling");
     // Not retried: the same model would be refused again.
     const before = server.tones.length;
     await assert.rejects(turn("Gpt_9_Chat", true), CopilotModelUnavailableError);
@@ -2905,7 +2907,7 @@ function testThrottleState() {
     unsubscribeBroken();
     noteServed();
   }
-  assert.deepEqual(changes, [
+  assert.deepEqual(changes.map(({ until, began }) => ({ until, began })), [
     { until: t0 + THROTTLE_HOLD_MS, began: true },
     { until: t0 + 10 * 60_000 + THROTTLE_HOLD_MS, began: false },
     { until: undefined, began: false },
@@ -2965,6 +2967,14 @@ function testAccountLevelErrors() {
   );
   assert.ok(quota instanceof CopilotQuotaExhaustedError);
   assert.equal(quota.window, "week");
+  assert.equal(quota.scope, "model");
+  assert.equal(quota.resetSource,"estimated");
+  const accountExhausted=serviceResultError({value:"OutOfCredits",errorCode:"TotalTurnDailyQuotaExhausted"},"Claude_Opus",now);
+  assert.ok(accountExhausted instanceof CopilotQuotaExhaustedError);
+  assert.equal(accountExhausted.scope,"account");
+  assert.equal(accountExhausted.tone,null,"account-wide exhaustion cannot mark one model unavailable");
+  assert.equal(accountExhausted.window,"day");
+  assert.equal(accountExhausted.resetSource,"estimated");
   assert.equal(quota.resetsAt, Date.UTC(2026, 9, 19));
   assert.ok(
     serviceResultError(
@@ -3052,7 +3062,7 @@ async function testThrottledTurn() {
       retryDelayMs: 1,
     }).then(() => text);
   };
-  noteServed();
+  noteServed(makeProfile(server.port));
   try {
     const before = Date.now();
     await assert.rejects(turn(), (error: unknown) => {
@@ -3068,7 +3078,7 @@ async function testThrottledTurn() {
       return true;
     });
     assert.equal(server.connections.length, 1, "no se reintenta: solo lo alargaría");
-    const until = accountThrottledUntil();
+    const until = accountThrottledUntil(Date.now(), makeProfile(server.port));
     assert.ok(
       until !== undefined && until >= before + THROTTLE_HOLD_MS,
       "las peticiones automáticas esperan",
@@ -3087,12 +3097,12 @@ async function testThrottledTurn() {
     // Any answered turn proves it lifted.
     throttle = false;
     assert.equal(await turn(), "OK");
-    assert.equal(accountThrottledUntil(), undefined);
+    assert.equal(accountThrottledUntil(Date.now(), makeProfile(server.port)), undefined);
     assert.equal(changes.at(-1)?.until, undefined);
   } finally {
     unsubscribe();
     onModelOutcome(undefined);
-    noteServed();
+    noteServed(makeProfile(server.port));
     server.close();
   }
   console.log(
@@ -3108,13 +3118,15 @@ async function testQuotaAndLicense() {
     send({ type: 2, invocationId: "0", item: { result: value } });
     send({ type: 3, invocationId: "0" });
   };
+  const profile = makeProfile(server.port);
   const flagged: { tone: string; available: boolean; reason?: string; until?: number }[] = [];
-  onModelOutcome((tone, available, reason, until) =>
-    flagged.push({ tone, available, reason, until }),
-  );
+  onModelOutcome((tone, available, reason, until, source) => {
+    assert.equal(source, profile);
+    flagged.push({ tone, available, reason, until });
+  });
   const turn = (tone: string | null) =>
     streamCopilotTurnWithRetry({
-      profile: makeProfile(server.port),
+      profile,
       endpointBase: mockBase(server.port),
       prompt: "PROMPT",
       tone,
@@ -3993,6 +4005,27 @@ function testOutputLimitNotice() {
 
 /** Deep debug: one summary line per turn (origin, scores, metering, result) and the model's sandbox work. */
 async function testTurnSummary() {
+  const invalid = new TurnSummary();
+  invalid.observe({ throttling: { metering: {
+    ValidZero: { remainingAllowance: 0 },
+    Negative: { remainingAllowance: -1 },
+    Infinity: { remainingAllowance: Infinity },
+    Fraction: { remainingAllowance: 0.25 },
+    Huge: { remainingAllowance: Number.MAX_SAFE_INTEGER },
+    "bad key": { remainingAllowance: 12 },
+  } } });
+  assert.deepEqual([...invalid.metering], [["ValidZero", 0]]);
+  invalid.observe({ throttling: { metering: { ValidZero: { remainingAllowance: -1 } } } });
+  assert.equal(invalid.metering.has("ValidZero"), false, "malformed new observation invalidates prior value");
+  const scoped = new TurnSummary();
+  scoped.observe({throttling:{metering:{
+    TotalTurnUsageDaily:{remainingAllowance:0},
+    GPT62SolQueryDaily:{remainingAllowance:7},
+    UnknownProviderKey:{remainingAllowance:42},
+  }}});
+  assert.deepEqual(scoped.quotaObservation(123).accountDaily,0);
+  assert.deepEqual(scoped.quotaObservation(123).modelAllowances,{GPT62SolQueryDaily:7});
+  assert.equal(scoped.quotaObservation(123).observedAt,123);
   const summary = new TurnSummary();
   summary.observe({
     throttling: {
@@ -6594,6 +6627,27 @@ function testModelCatalog() {
   // The account's menu (getgptlist): families flattened, Auto left out, junk dropped.
   assert.equal(parseModelMenu(null), null);
   assert.equal(parseModelMenu({ gptList: [{ gptId: "x" }] }), null, "no menu at all");
+  // PR #106: keep explicit account menu observations and bundle hints separate.
+  const secondary = parseSecondaryModelDiscovery({
+    store: {
+      conversationPageHistoryList: { chats: [{ title: "Claude_PrivateName", id: "Gpt_99_Secret" }] },
+      modelSelectorMetadata: { availableModelSelectionOptions: [
+        { id: "Gpt_61_Sol_Reasoning" },
+        { id: "Family", itemGroup: [{ id: "Claude_Opus" }, { id: "Claude_Opus" }] },
+        { id: "Invalid@paid" },
+      ] },
+    },
+  }, ['const x = "Claude_Opus"; const y = "Gpt_6_Sol_Reasoning";'], 1234);
+  assert.deepEqual(secondary.menuSelectors, ["Gpt_61_Sol_Reasoning", "Claude_Opus"]);
+  assert.deepEqual(secondary.bundleCandidates, ["Claude_Opus", "Gpt_6_Sol_Reasoning"]);
+  assert.equal(secondary.menuStatus, "observed");
+  assert.equal(secondary.bundleStatus, "observed");
+  assert.equal(parseSecondaryModelDiscovery({}, Array(9).fill(""), 1234).bundleStatus, "bounded");
+  assert.equal(secondary.scenario, null);
+  assert.equal(secondary.routeEntitlement, "unverified");
+  assert.equal(secondary.observedAt, 1234);
+  assert.equal(parseSecondaryModelDiscovery({ store: { unrelated: "Claude_Opus" } }, [], 1234).menuStatus, "missing");
+  assert.equal(parseSecondaryModelDiscovery({ store: { availableModelSelectionOptions: [] } }, [], 1234).menuStatus, "observed");
   const included = parseModelMenu(INCLUDED_MENU)!;
   assert.deepEqual(
     included.map((entry) => [entry.tone, entry.name]),
@@ -6767,9 +6821,36 @@ async function testModelMenuFetch() {
       (await load()).map((entry) => entry.tone),
       ["Chat", "Reasoning", "Gpt_5_6_Chat", "Gpt_5_6_Reasoning"],
     );
+    // Exact multi-menu observation: all returned gptList positions remain
+    // distinct without exposing Magic as another routable model.
+    const menu=(ids:string[])=>({clientPreferences:{modelSelectorMetadata:{availableModelSelectionOptions:ids.map(id=>({id}))}}});
+    body={gptList:[menu(["Magic","Claude_Opus"]),{},{},{},{},
+      menu(["Magic","Chat","Reasoning","Gpt_62_Chat","Gpt_62_Sol_Reasoning"]),
+      menu(["Magic","Chat","Reasoning","Gpt_62_Chat","Gpt_62_Sol_Reasoning"])]};
+    let multi:import("@m365copilot/core/bizchat").ModelMenuObservations|undefined;
+    const multiEntries=await fetchModelMenu({profile,endpointBase:mockBase(server.port),onObservations:value=>{multi=value;}});
+    assert.deepEqual(multiEntries.map(entry=>entry.tone),["Claude_Opus","Chat","Reasoning","Gpt_62_Chat","Gpt_62_Sol_Reasoning"]);
+    assert.deepEqual(multi?.included.menus?.map(menu=>menu.index),[0,5,6]);
+    assert.deepEqual(multi?.included.menus?.[0]?.selectors,["Magic","Claude_Opus"]);
+    assert.equal(multi?.included.status,"success");
+    assert.equal(multi?.paid.status,"failed");
+    body={gptList:[menu(["Magic"])]};
+    assert.deepEqual(await fetchModelMenu({profile,endpointBase:mockBase(server.port),onObservations:value=>{multi=value;}}),[]);
+    assert.equal(multi?.included.status,"success");
+    assert.deepEqual(multi?.included.menus,[{index:0,selectors:["Magic"]}]);
+    body=null;
     // No included menu: nothing (the caller keeps the last one).
     status.OfficeWebIncludedCopilot = 401;
-    await assert.rejects(load(), CopilotAuthError);
+    status.OfficeWebPaidCopilot = 200;
+    let observed: any;
+    await assert.rejects(() => fetchModelMenu({
+      profile, endpointBase: mockBase(server.port),
+      onObservations: value => { observed = value; },
+    }), CopilotAuthError);
+    assert.equal(observed.included.status, "failed");
+    assert.equal(observed.paid.status, "success");
+    assert.equal(observed.paid.scenario, "OfficeWebPaidCopilot");
+    assert.ok(observed.paid.selectors.includes("Gpt_61_Sol_Reasoning"));
     status.OfficeWebIncludedCopilot = 200;
     body = { gptList: [] };
     await assert.rejects(load(), /no model menu/);
@@ -6929,6 +7010,7 @@ async function testDeepDebugTraceOfATurn() {
   const server = await startMockServer("snapshot");
   const profile = makeProfile(server.port);
   let text = "";
+  let teardown: Promise<void> | undefined;
   try {
     await streamCopilotTurn({
       profile,
@@ -6937,8 +7019,11 @@ async function testDeepDebugTraceOfATurn() {
       tone: null,
       signal: new AbortController().signal,
       callbacks: { onText: (d) => (text += d) },
+      onTurnHandle: handle => { teardown = handle.teardown; },
     });
-    await new Promise((resolve) => setTimeout(resolve, 80)); // the socket's close event
+    // The answer can settle before terminal evidence or socket close.
+    assert.ok(teardown);
+    await teardown;
   } finally {
     setDeepDebug(false);
     server.close();
@@ -6969,6 +7054,7 @@ async function testDeepDebugTraceOfATurn() {
   // Mode off: a whole turn leaves no deep trace at all.
   clearLog();
   const quiet = await startMockServer("snapshot");
+  let quietTeardown: Promise<void> | undefined;
   try {
     await streamCopilotTurn({
       profile: makeProfile(quiet.port),
@@ -6977,7 +7063,10 @@ async function testDeepDebugTraceOfATurn() {
       tone: null,
       signal: new AbortController().signal,
       callbacks: { onText: () => {} },
+      onTurnHandle: handle => { quietTeardown = handle.teardown; },
     });
+    assert.ok(quietTeardown);
+    await quietTeardown;
   } finally {
     quiet.close();
   }

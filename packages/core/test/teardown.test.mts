@@ -122,9 +122,13 @@ import {
   streamCopilotTurn,
   streamCopilotTurnWithRetry,
   CopilotClientError,
+  CopilotLicenseError,
+  isAccountLevelError,
+  serviceResultError,
   CopilotTeardownTimeoutError,
   CopilotUnconfirmedTeardownError,
   type CopilotTurnHandle,
+  noteThrottled, noteServed, accountThrottledUntil, THROTTLE_HOLD_MS,
 } from "../src/bizchat/index.ts";
 import type { CopilotProfile } from "../src/bizchat/profile.ts";
 
@@ -235,12 +239,14 @@ function startMockServer(options: {
   reply: Reply;
   stop: StopBehavior;
   snapshotFrames?: unknown[];
+  wireFrames?: (invocationId: string) => object[];
   failFirstConnection?: boolean;
   handshakeErrorFirstConnection?: boolean;
   transientErrorFirstConnection?: boolean;
   transientResultFirstConnection?: boolean;
   errorCompletion?: boolean;
   internalErrorEnd?: "matching" | "foreign" | "missing" | "error";
+  licenseErrorCode?: string;
   disengagedEnd?: "matching" | "foreign" | "missing" | "error" | "result" | "noid" | "foreign-marker";
   hangUploads?: boolean;
   stopErrorValue?: unknown;
@@ -414,7 +420,9 @@ function startMockServer(options: {
               if (options.internalErrorEnd) {
                 socket.send(JSON.stringify({
                   type: 2, invocationId: frame.invocationId,
-                  item: { result: { value: "InternalError", message: "try again" } },
+                  item: { result: options.licenseErrorCode
+                    ? { value: "ForbiddenRequest", errorCode: options.licenseErrorCode }
+                    : { value: "InternalError", message: "try again" } },
                 }) + RS);
                 if (options.internalErrorEnd === "missing") socket.close();
                 else setTimeout(() => socket.send(JSON.stringify({
@@ -422,6 +430,12 @@ function startMockServer(options: {
                   invocationId: options.internalErrorEnd === "foreign" ? "999" : frame.invocationId,
                   ...(options.internalErrorEnd === "error" ? { error: "failed" } : {}),
                 }) + RS), 15);
+                return;
+              }
+              if (options.wireFrames) {
+                for (const response of options.wireFrames(frame.invocationId)) {
+                  socket.send(JSON.stringify(response) + RS);
+                }
                 return;
               }
               if (options.snapshotFrames) {
@@ -442,6 +456,7 @@ function startMockServer(options: {
                 );
               } else if (options.reply === "end-of-request") {
                 socket.send(botUpdate([{ author: "bot", messageType: "EndOfRequest" }]));
+                socket.send(JSON.stringify({ type: 3, invocationId: frame.invocationId }) + RS);
               }
             }, 5);
           }
@@ -1882,11 +1897,12 @@ async function testWrapperHardCancelDuringPendingRetryGateBlocksRetry() {
   console.log("  ✓ R13 C3 wrapper hardCancel during pending retry gate -> no retry, teardown rejects");
 }
 
-async function testInternalErrorCompletion() {
-  for (const end of ["matching", "foreign", "missing", "error"] as const) {
+async function testInternalErrorCompletion(licenseErrorCode?: string) {
+  const terminals = ["matching", "foreign", "missing", "error"] as const;
+  for (const end of terminals) {
     let sent = 0;
     const server = await startMockServer({
-      reply: "partial", stop: "ack", internalErrorEnd: end,
+      reply: "partial", stop: "ack", internalErrorEnd: end, licenseErrorCode,
       onChatInvocation: () => { sent++; },
     });
     try {
@@ -1899,7 +1915,12 @@ async function testInternalErrorCompletion() {
       });
       assert.ok(handle);
       const closed = handle.teardown.then(() => true, () => false);
-      await assert.rejects(within(turn, 4000, "internal error"), /InternalError/);
+      if (licenseErrorCode) {
+        await assert.rejects(within(turn, 4000, "model license refusal"), (error: unknown) =>
+          error instanceof CopilotLicenseError && error.errorCode === licenseErrorCode);
+      } else {
+        await assert.rejects(within(turn, 4000, "internal error"), /InternalError/);
+      }
       assert.equal(await within(closed, 4000, "close"), end === "matching", end);
       assert.equal(sent, 1);
     } finally {
@@ -1909,7 +1930,7 @@ async function testInternalErrorCompletion() {
 }
 
 async function testDisengagedCompletion() {
-  for (const end of ["matching", "foreign", "missing", "error", "result", "noid", "foreign-marker"] as const) {
+  for (const end of ["matching", "foreign", "missing", "error", "result", "noid"] as const) {
     let sent = 0;
     const server = await startMockServer({
       reply: "partial", stop: "ack", disengagedEnd: end,
@@ -1981,15 +2002,19 @@ async function testAuthoritativeSnapshots() {
   let latest:string | undefined;
   let legacy="";
   let handle:CopilotTurnHandle|undefined;
+  let diagnostics: import("../src/bizchat/client.ts").NativeTurnDiagnostics | null | undefined;
   try {
     await within(streamCopilotTurnWithRetry({
       profile:makeProfile(server.port), endpointBase:mockBase(server.port),prompt:"PROMPT",tone:null,
       signal:new AbortController().signal,
-      callbacks:{onText:(delta)=>{legacy+=delta;},onTextSnapshot:(text:string)=>{latest=text;}},
+      callbacks:{onText:(delta)=>{legacy+=delta;},onTextSnapshot:(text:string)=>{latest=text;},onQuotaObservation:observation=>{diagnostics=observation.diagnostics;}},
       onTurnHandle:h=>{handle=h;}
     }),5000,"snapshot turn");
     assert.equal(latest,"Final citation [2] repeated","authoritative replacements must not concatenate old snapshots");
     assert.equal(legacy,"","snapshot consumer must not also receive append-only text");
+    assert.equal(diagnostics?.stream?.textEvents,7,"count accepted nonempty text events before downstream buffering");
+    assert.equal(diagnostics?.stream?.receivedChars,73,"count revision text once rather than entire repeated snapshots");
+    assert.ok(typeof diagnostics?.stream?.firstTextMs === "number");
     assert.ok(handle);
     await within(handle.teardown,5000,"snapshot teardown");
   } finally {server.close();}
@@ -2010,12 +2035,92 @@ async function testLegacyCrossMessageDuplicate() {
     assert.equal(legacy,"hello world plus");
   } finally {server.close();}
 }
+async function testTerminalEvidence(kind: "close" | "noid" | "unbound-end" | "foreign" | "foreign-end" | "foreign-marker" | "tool" | "card") {
+  const controller = new AbortController();
+  const marker = "tool marker";
+  const server = await startMockServer({
+    reply: "partial", stop: "ack", wireFrames: id => {
+      const update = (text: string, invocationId = id) => ({
+        type: 2, invocationId, item: { messages: [{ author: "bot", text }] },
+      });
+      if (kind === "tool") return [update(marker)];
+      if (kind === "card") return [update("verified"), { type: 2, invocationId: id,
+        item: { messages: [{ author: "bot", messageType: "RenderCardRequest" }] } }];
+      if (kind === "foreign-marker") return [
+        { type: 2, invocationId: "999", item: { messages: [{ author: "bot", messageType: "Disengaged" }] } },
+        update("verified"), { type: 3, invocationId: id },
+      ];
+      if (kind === "unbound-end") return [update("verified"),
+        { type: 1, target: "update", arguments: [{ messages: [{ author: "bot", messageType: "EndOfRequest" }] }] }];
+      if (kind === "foreign") return [update("foreign", "999"), update("verified"), { type: 3, invocationId: id }];
+      if (kind === "foreign-end") return [
+        { type: 2, invocationId: "999", item: { messages: [{ author: "bot", messageType: "EndOfRequest" }] } },
+        update("verified"), { type: 3, invocationId: id },
+      ];
+      return [update("verified"), kind === "close" ? { type: 7 } : { type: 3 }];
+    },
+  });
+  let handle: CopilotTurnHandle | undefined;
+  let answer = "";
+  try {
+    await within(streamCopilotTurnWithRetry({
+      profile: makeProfile(server.port), endpointBase: mockBase(server.port), prompt: "test", tone: null,
+      signal: new AbortController().signal, stopSignal: controller.signal, mode: kind === "card" ? "tools" : undefined,
+      callbacks: { onText: text => { answer += text; if (kind === "tool") controller.abort(); } },
+      onTurnHandle: h => { handle = h; void h.teardown.catch(() => {}); },
+    }), 4000, kind);
+    assert.ok(handle);
+    if (kind === "close" || kind === "noid" || kind === "unbound-end") {
+      await assert.rejects(within(handle.teardown, 4000, kind), CopilotUnconfirmedTeardownError);
+    } else {
+      await within(handle.teardown, 4000, kind);
+    }
+    assert.equal(answer, kind === "tool" ? marker : "verified");
+    if (kind === "tool" || kind === "card") assert.equal(server.stops(), 1);
+  } finally {
+    handle?.hardCancel();
+    server.close();
+  }
+}
 const tests: Array<[string, () => Promise<void>]> = [
+  ["late success in account A cannot clear account B throttle", async () => {
+    const a = makeProfile(0);
+    const b = {...a, claims: {...a.claims, oid: "other-oid"}};
+    const now = Date.now();
+    noteThrottled(now, b);
+    assert.equal(accountThrottledUntil(now, a), undefined);
+    assert.equal(accountThrottledUntil(now, b), now + THROTTLE_HOLD_MS);
+    noteServed(a);
+    assert.equal(accountThrottledUntil(now, b), now + THROTTLE_HOLD_MS);
+    noteServed(b);
+    assert.equal(accountThrottledUntil(now, b), undefined);
+  }],
+  ["bare SignalR close cannot confirm teardown", () => testTerminalEvidence("close")],
+  ["no-id completion cannot confirm teardown", () => testTerminalEvidence("noid")],
+  ["unbound EndOfRequest cannot confirm teardown", () => testTerminalEvidence("unbound-end")],
+  ["foreign stream text ignored", () => testTerminalEvidence("foreign")],
+  ["foreign refusal ignored", () => testTerminalEvidence("foreign-marker")],
+  ["RenderCardRequest in tools mode requires stop", () => testTerminalEvidence("card")],
+  ["foreign EndOfRequest ignored", () => testTerminalEvidence("foreign-end")],
+  ["type2 tool stream item still requires confirmed stop", () => testTerminalEvidence("tool")],
+  ["Explicit model licence refusals are terminal account errors", async () => {
+    for (const errorCode of ["ClaudeUnavailableForLicense", "PremiumModelUnavailableForLicense"]) {
+      for (const paid of [false, true]) {
+        const error = serviceResultError({value: "ForbiddenRequest", errorCode}, "Claude_Sonnet", 0, paid);
+        assert.ok(error instanceof CopilotLicenseError);
+        assert.equal(error.errorCode, errorCode);
+        assert.equal(isAccountLevelError(error), true);
+      }
+    }
+    assert.equal(serviceResultError({value: "ForbiddenRequest"}, "Claude_Sonnet"), null);
+  }],
   ["legacy cross-message repeated content is deduplicated",testLegacyCrossMessageDuplicate],
   ["authoritative snapshots replace edits and preserve separate messages",testAuthoritativeSnapshots],
   ["Nested tool schemas and quoted JSON array arguments", testStructuredToolCatalog],
   ["Disengaged requires exact empty completion, preserves error, and never retries", testDisengagedCompletion],
   ["InternalError requires exact completion and never retries", testInternalErrorCompletion],
+  ["Model license refusal requires exact completion and never retries",
+    () => testInternalErrorCompletion("ClaudeUnavailableForLicense")],
   ["cancel -> stop-ack -> teardown resolves", testCancelStopAckResolvesTeardown],
   ["cancel -> no ack + open past grace -> teardown rejects", testCancelNoAckRejectsTeardown],
   ["normal completion -> teardown resolves", testNormalCompletionResolvesTeardown],

@@ -7,6 +7,7 @@ import {
 } from "@m365copilot/core";
 import { ext } from "@/utils/api";
 import { sendMessage } from "@/utils/messaging";
+import {lastObservedRequestTone,type ObservedModelGroup} from "@/utils/detectedModels";
 import { getLocale, t, type MessageKey } from "@/utils/i18n";
 import { StatusRow, type Tone } from "./components/StatusRow";
 import { ConnectionArt } from "./components/ConnectionArt";
@@ -20,6 +21,8 @@ interface ServerStatus {
   rejected: boolean;
   expiresInMinutes: number | null;
   capturedAt: string | null;
+  modelDiscovery: ObservedModelGroup[];
+  modelDiscoverySource?:"live"|"cached"|null;
 }
 
 interface ProfileState {
@@ -33,6 +36,7 @@ interface ProfileState {
   rejected: boolean;
   /** Estado del perfil en el backend local (m365-copilot-server), si responde. */
   server: ServerStatus | null;
+  requestedTone:string|null;
 }
 
 const EMPTY: ProfileState = {
@@ -43,6 +47,7 @@ const EMPTY: ProfileState = {
   kind: null,
   rejected: false,
   server: null,
+  requestedTone:null,
 };
 
 /** Qué está haciendo el auto-renovador, en un par de palabras, y con qué color. */
@@ -84,6 +89,7 @@ export default function App() {
         kind: status.accountKind,
         rejected: rejectedByVSCode(status.syncState.lastError),
         server: await sendMessage("GET_SERVER_STATUS", undefined),
+        requestedTone:lastObservedRequestTone(store),
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -139,6 +145,12 @@ export default function App() {
   const openM365 = () =>
     run(async () => {
       await ext().tabs.create({ url: M365_CHAT_URL });
+      window.close();
+    });
+
+  const openDashboard = () =>
+    run(async () => {
+      await ext().tabs.create({ url: "http://127.0.0.1:51828/dashboard" });
       window.close();
     });
 
@@ -222,7 +234,14 @@ export default function App() {
       </div>
 
       {showSettings ? (
-        <SettingsPanel onClose={() => setShowSettings(false)} />
+        <SettingsPanel
+          onClose={() => setShowSettings(false)}
+          kind={profile.kind}
+          modelDiscovery={profile.server?.capturedAt===profile.capturedAt&&profile.server?.usable
+            ? profile.server.modelDiscovery : []}
+          modelDiscoverySource={profile.server?.modelDiscoverySource??null}
+          requestedTone={profile.requestedTone}
+        />
       ) : (
         <>
       <section className="hero">
@@ -234,17 +253,6 @@ export default function App() {
       </section>
 
       <dl className="list">
-        <StatusRow
-          label={t("row.account")}
-          tone={profile.kind ? "ok" : "neutral"}
-          value={t(
-            profile.kind === "personal"
-              ? "account.personal"
-              : profile.kind === "enterprise"
-                ? "account.enterprise"
-                : "account.none",
-          )}
-        />
         <StatusRow label={t("row.token")} tone={token.tone} value={token.label} />
         <StatusRow label={t("row.vscode")} tone={vsc.tone} value={vsc.label} />
         <StatusRow
@@ -254,6 +262,7 @@ export default function App() {
         />
         <StatusRow label={t("row.renewal")} tone={renewal.tone} value={t(renewal.label)} />
       </dl>
+
 
       {error && (
         <div className="message" role="alert">
@@ -305,6 +314,9 @@ export default function App() {
       </div>
 
       <div className="actions">
+        <button className="button" disabled={busy} onClick={openDashboard}>
+          {t("button.openDashboard")}
+        </button>
         <button className="button subtle" disabled={busy} onClick={togglePause}>
           {t(paused ? "button.resume" : "button.pause")}
         </button>
