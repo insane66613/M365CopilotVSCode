@@ -365,6 +365,8 @@ export interface ServiceResult {
 export interface WebSource {
   readonly title: string;
   readonly url: string;
+  /** Exact provider citationRefId, never an inferred source position. */
+  readonly citationId?: string;
 }
 
 /**
@@ -2165,21 +2167,81 @@ function consumeBotMessage(
  * The pages a bot message cites: `sourceAttributions` (BizChat's own field),
  * with a title and a URL each.
  */
+function sourceUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 8192 ||
+      /[\s\\<>]/u.test(value) || Array.from(value).some(char => {
+        const code = char.charCodeAt(0);
+        return code < 32 || code === 127;
+      })) return undefined;
+  try {
+    const parsed = new URL(value);
+    if ((parsed.protocol === "https:" || parsed.protocol === "http:") &&
+        parsed.hostname && !parsed.username && !parsed.password &&
+        /^https?:\/\//i.test(value)) return value;
+  } catch { /* Malformed provider reference: do not turn it into a link. */ }
+  return undefined;
+}
+
+/** Chathub returns both legacy sourceAttributions and a references dictionary.
+ * The dictionary's citationRefId, not the dictionary key or source order,
+ * is the ID used in inline turnNsearchN / turnNviewN tokens.
+ */
 export function sourcesOf(message: Record<string, unknown>): WebSource[] {
-  const list = message.sourceAttributions;
-  if (!Array.isArray(list)) return [];
   const sources: WebSource[] = [];
-  for (const item of list) {
+  const list = message.sourceAttributions;
+  if (Array.isArray(list)) for (const item of list.slice(0, 256)) {
     if (!item || typeof item !== "object") continue;
     const record = item as Record<string, unknown>;
-    const url = [record.seeMoreUrl, record.url, record.link].find(
-      (value) => typeof value === "string" && /^https?:\/\//.test(value),
-    );
-    if (typeof url !== "string") continue;
+    const url = [record.seeMoreUrl, record.url, record.link].map(sourceUrl).find(Boolean);
+    if (!url) continue;
     const title = [record.providerDisplayName, record.title, record.name].find(
       (value) => typeof value === "string" && value.trim(),
     );
-    sources.push({ url, title: typeof title === "string" ? title.trim() : url });
+    let citationId: string | undefined;
+    const metadata = record.referenceMetadata;
+    // Legacy attribution metadata is a JSON string in the captured Chathub
+    // response. Only an explicitly cited ID is an inline mapping.
+    if ((record.isCitedInResponse === true || record.isCitedInResponse === "True") &&
+        typeof metadata === "string" && metadata.length <= 32768) {
+      try {
+        const parsed = JSON.parse(metadata) as unknown;
+        if (parsed && typeof parsed === "object") {
+          const id = (parsed as Record<string, unknown>).citationRefId;
+          if (typeof id === "string" && /^turn\d{1,8}(?:search|view)\d{1,8}$/.test(id)) citationId = id;
+        }
+      } catch { /* Legacy source can still be listed without an inline ID. */ }
+    }
+    sources.push({ url, title: typeof title === "string" ? title.trim().slice(0, 512) : url,
+      ...(citationId ? { citationId } : {}) });
+  }
+  const references = message.references;
+  if (references && typeof references === "object" && !Array.isArray(references)) {
+    for (const item of Object.values(references).slice(0, 512)) {
+      if (!item || typeof item !== "object") continue;
+      const record = item as Record<string, unknown>;
+      const citationId = record.citationRefId;
+      const url = sourceUrl(record.targetLink);
+      if (record.isCitedInResponse !== true || typeof citationId !== "string" ||
+          !/^turn\d{1,8}(?:search|view)\d{1,8}$/.test(citationId) || !url) continue;
+      let title = url;
+      const display = record.displayData;
+      const content = display && typeof display === "object"
+        ? (display as Record<string, unknown>).content : undefined;
+      if (typeof content === "string" && content.length <= 32768) {
+        try {
+          const parsed = JSON.parse(content) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const data = parsed as Record<string, unknown>;
+            const candidate = [data.Title, data.label, data.providerDisplayName].find(
+              (value) => typeof value === "string" && value.trim(),
+            );
+            if (typeof candidate === "string") title = candidate.trim().slice(0, 512);
+          }
+        } catch { /* The source URL is still exact; display text is optional. */ }
+      }
+      // Preserve conflicting ID/URL pairs rather than silently choosing one.
+      sources.push({ citationId, url, title });
+    }
   }
   return sources;
 }
