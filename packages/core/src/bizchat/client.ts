@@ -214,6 +214,8 @@ export interface StreamCallbacks {
   onDone?: () => void;
   /** Web pages the answer cites (web turns, see {@link TurnMode}). */
   onSources?: (sources: readonly WebSource[]) => void;
+  /** Complete source set associated with this exact bot text snapshot, including empty. */
+  onSourceSnapshot?: (text: string, sources: readonly WebSource[]) => void;
   /**
    * The model ran something in M365's own cloud sandbox (`/mnt/data`,
    * `/home/claude`…) — not on this machine, whatever it says next. `detail` is
@@ -1904,6 +1906,7 @@ export async function streamCopilotTurn(options: {
           },
           respondPing: () => send(JSON.stringify({ type: 6 }) + RS, "SignalR ping reply"),
           onSources: (sources) => callbacks.onSources?.(sources),
+          onSourceSnapshot: (text, sources) => callbacks.onSourceSnapshot?.(text, sources),
           observe: (payload) => summary.observe(payload),
           onProgress: (message) => {
             const detail = remoteWorkOf(message);
@@ -1954,6 +1957,7 @@ interface FrameHandlers {
   ) => void;
   respondPing: () => void;
   onSources: (sources: readonly WebSource[]) => void;
+  onSourceSnapshot: (text: string, sources: readonly WebSource[]) => void;
   /** Every payload, for the turn's summary (scores, metering, result). */
   observe: (payload: Record<string, unknown>) => void;
   /** A bot `Progress` message (its own sandbox work shows up here). */
@@ -2158,6 +2162,7 @@ function consumeBotMessage(
     const messageId = typeof msg.messageId === "string" ? msg.messageId : undefined;
     if (msg.contentOrigin === "BotConnection" && msg.text) h.onCannedReply(msg.text, messageId, h.emitText);
     else h.emitText(msg.text, false, messageId);
+    h.onSourceSnapshot(msg.text, sources);
     return "text";
   }
   return "skip";
@@ -2189,7 +2194,12 @@ function sourceUrl(value: unknown): string | undefined {
 export function sourcesOf(message: Record<string, unknown>): WebSource[] {
   const sources: WebSource[] = [];
   const list = message.sourceAttributions;
-  if (Array.isArray(list)) for (const item of list.slice(0, 256)) {
+  const references = message.references;
+  // A bounded prefix cannot prove uniqueness; reject the whole mapping on overflow.
+  if ((Array.isArray(list) && list.length > 256) ||
+      (references && typeof references === "object" && !Array.isArray(references) &&
+       Object.keys(references).length > 512)) return [];
+  if (Array.isArray(list)) for (const item of list) {
     if (!item || typeof item !== "object") continue;
     const record = item as Record<string, unknown>;
     const url = [record.seeMoreUrl, record.url, record.link].map(sourceUrl).find(Boolean);
@@ -2214,9 +2224,8 @@ export function sourcesOf(message: Record<string, unknown>): WebSource[] {
     sources.push({ url, title: typeof title === "string" ? title.trim().slice(0, 512) : url,
       ...(citationId ? { citationId } : {}) });
   }
-  const references = message.references;
   if (references && typeof references === "object" && !Array.isArray(references)) {
-    for (const item of Object.values(references).slice(0, 512)) {
+    for (const item of Object.values(references)) {
       if (!item || typeof item !== "object") continue;
       const record = item as Record<string, unknown>;
       const citationId = record.citationRefId;

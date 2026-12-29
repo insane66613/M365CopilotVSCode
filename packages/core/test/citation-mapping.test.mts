@@ -32,4 +32,10 @@ assert.deepEqual(sourcesOf({sourceAttributions:[{
   providerDisplayName:"Legacy",seeMoreUrl:"https://example.org/legacy",isCitedInResponse:"True",
   referenceMetadata: JSON.stringify({ citationRefId:"turn1search20" }),
 }]}), [{title:"Legacy",url:"https://example.org/legacy",citationId:"turn1search20"}]);
-console.log("citation mapping: exact IDs, uncited exclusion, unsafe URL rejection, conflicts preserved");
+const oversized = Object.fromEntries(Array.from({length:513}, (_,i) =>
+  [String(i), ref("turn1view1", "https://example.org/" + i)]));
+assert.deepEqual(sourcesOf({references: oversized}), []);
+assert.deepEqual(sourcesOf({sourceAttributions:Array.from({length:257},()=>({
+  providerDisplayName:"Legacy",seeMoreUrl:"https://example.org/legacy",
+}))}), []);
+console.log("citation mapping: exact IDs, uncited exclusion, unsafe URL rejection, conflicts and overflow preserved");

@@ -2019,6 +2019,36 @@ async function testAuthoritativeSnapshots() {
     await within(handle.teardown,5000,"snapshot teardown");
   } finally {server.close();}
 }
+async function testNativeCitationSnapshots() {
+  const text = "Official \ue200cite\ue202turn2search34\ue201";
+  const make = (url:string) => ({author:"bot",messageId:"one",text,
+    sourceAttributions:[],
+    references:{"1-c963d5":{citationRefId:"turn2search34",targetLink:url,isCitedInResponse:true,
+      displayData:{type:"text/json",renderType:"CITATION",content:JSON.stringify({Title:"Official"})}}},
+  });
+  const server = await startMockServer({reply:"end-of-request",stop:"ack",snapshotFrames:[
+    {messages:[make("https://example.org/old")]},
+    {messages:[make("https://example.org/final")]},
+    {messages:[{author:"bot",messageId:"one",text,sourceAttributions:[],references:{}}]},
+  ]});
+  const snapshots: unknown[] = [];
+  let handle:CopilotTurnHandle|undefined;
+  try {
+    await within(streamCopilotTurnWithRetry({
+      profile:makeProfile(server.port),endpointBase:mockBase(server.port),prompt:"PROMPT",tone:null,
+      mode:"web",signal:new AbortController().signal,
+      callbacks:{onText:()=>{},onTextSnapshot:()=>{},onSourceSnapshot:(answer,sources)=>snapshots.push({answer,sources})},
+      onTurnHandle:h=>{handle=h;}
+    }),5000,"citation snapshot turn");
+    assert.deepEqual(snapshots,[
+      {answer:text,sources:[{citationId:"turn2search34",url:"https://example.org/old",title:"Official"}]},
+      {answer:text,sources:[{citationId:"turn2search34",url:"https://example.org/final",title:"Official"}]},
+      {answer:text,sources:[]},
+    ]);
+    assert.ok(handle);
+    await within(handle.teardown,5000,"citation snapshot teardown");
+  }finally{server.close();}
+}
 async function testLegacyCrossMessageDuplicate() {
   const msg = (messageId:string,text:string) => ({author:"bot",messageId,text});
   const server = await startMockServer({reply:"end-of-request",stop:"ack",snapshotFrames:[
@@ -2116,6 +2146,7 @@ const tests: Array<[string, () => Promise<void>]> = [
   }],
   ["legacy cross-message repeated content is deduplicated",testLegacyCrossMessageDuplicate],
   ["authoritative snapshots replace edits and preserve separate messages",testAuthoritativeSnapshots],
+  ["native citation metadata is bound to each exact text snapshot including empty",testNativeCitationSnapshots],
   ["Nested tool schemas and quoted JSON array arguments", testStructuredToolCatalog],
   ["Disengaged requires exact empty completion, preserves error, and never retries", testDisengagedCompletion],
   ["InternalError requires exact completion and never retries", testInternalErrorCompletion],
