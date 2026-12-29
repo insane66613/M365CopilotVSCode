@@ -214,7 +214,8 @@ export interface StreamCallbacks {
   onDone?: () => void;
   /** Web pages the answer cites (web turns, see {@link TurnMode}). */
   onSources?: (sources: readonly WebSource[]) => void;
-  /** Complete source set associated with this exact bot text snapshot, including empty. */
+  /** Final source set for the exact assembled turn text when onTextSnapshot is enabled,
+   * otherwise the legacy individual bot message snapshot. Empty sets revoke prior mappings. */
   onSourceSnapshot?: (text: string, sources: readonly WebSource[]) => void;
   /**
    * The model ran something in M365's own cloud sandbox (`/mnt/data`,
@@ -1277,6 +1278,10 @@ export async function streamCopilotTurn(options: {
   // answer into two messages, leaking the tool call as visible text
   // instead of executing it. Track per messageId instead.
   const knownMessageText = new Map<string, string>();
+  const knownMessageSources = new Map<string, { text: string; sources: readonly WebSource[]; size: number }>();
+  let retainedSourceCount = 0;
+  let retainedSourceSize = 0;
+  let sourceOverflow = false;
   const NO_MESSAGE_ID = "__default__";
   let currentMessageId = NO_MESSAGE_ID;
   let sawMessageSnapshot = false;
@@ -1421,6 +1426,77 @@ export async function streamCopilotTurn(options: {
       fail(new CopilotClientError(t("client.error.turnTimeout")));
     }, MAX_TURN_MS);
 
+    const clearMessageSources = (id: string) => {
+      const prior = knownMessageSources.get(id);
+      if (!prior) return;
+      retainedSourceCount -= prior.sources.length;
+      retainedSourceSize -= prior.size;
+      knownMessageSources.delete(id);
+    };
+    const retainMessageSources = (id: string, text: string, list: readonly WebSource[]) => {
+      clearMessageSources(id);
+      if (sourceOverflow || !list.length || knownMessageText.get(id) !== text) return;
+      const size = list.reduce((total, source) => total + source.url.length + source.title.length +
+        (source.citationId?.length ?? 0), 0);
+      // Bound retained provider records before final aggregation. Overflow is
+      // sticky for this turn: a truncated dictionary cannot prove uniqueness.
+      if (retainedSourceCount + list.length > 2048 || retainedSourceSize + size > 2 * 1024 * 1024) {
+        sourceOverflow = true;
+        knownMessageSources.clear();
+        retainedSourceCount = retainedSourceSize = 0;
+        return;
+      }
+      knownMessageSources.set(id, { text, sources: list, size });
+      retainedSourceCount += list.length;
+      retainedSourceSize += size;
+    };
+    // A provider message snapshot is NOT the assembled response. Keep exact
+    // per-message provenance across progress messages and later revisions.
+    // Scan just once, at completion, not for every incremental token.
+    const publishSourceSnapshot = () => {
+      if (!callbacks.onTextSnapshot || !callbacks.onSourceSnapshot) return;
+      const text = [...knownMessageText.values()].join("");
+      if (sourceOverflow || text.length > 100_000) {
+        callbacks.onSourceSnapshot(text, []);
+        return;
+      }
+      const counts = new Map<string, number>();
+      const blocked = new Set<string>();
+      const exact = new Map<string, WebSource>();
+      const legacy = new Map<string, WebSource>();
+      const idsOf = (value: string) => Array.from(value.matchAll(
+        /\ue200cite\ue202(turn\d{1,8}(?:search|view)\d{1,8}(?:\ue202turn\d{1,8}(?:search|view)\d{1,8})*)\ue201/g,
+      )).flatMap(match => match[1]!.split("\ue202"));
+      for (const [id, value] of knownMessageText) {
+        const snapshot = knownMessageSources.get(id);
+        const list = snapshot?.text === value ? snapshot.sources : [];
+        const refs = idsOf(value);
+        const local = new Set(refs);
+        const bound = new Set(list.map(source => source.citationId));
+        for (const ref of refs) {
+          counts.set(ref, (counts.get(ref) ?? 0) + 1);
+          // The same ID in an unbound message must not inherit a different
+          // message's URL, even if the latter has valid metadata.
+          if (!bound.has(ref)) blocked.add(ref);
+        }
+        for (const source of list) {
+          const ref = source.citationId;
+          if (!ref) { legacy.set(source.url, source); continue; }
+          if (!local.has(ref)) continue;
+          const prior = exact.get(ref);
+          if (prior && prior.url !== source.url) blocked.add(ref);
+          else if (!prior) exact.set(ref, source);
+        }
+      }
+      // A token assembled across message boundaries has no exact binding.
+      const fullCounts = new Map<string, number>();
+      for (const ref of idsOf(text)) fullCounts.set(ref, (fullCounts.get(ref) ?? 0) + 1);
+      for (const [ref, count] of fullCounts) if (counts.get(ref) !== count) blocked.add(ref);
+      callbacks.onSourceSnapshot(text, [ ...legacy.values(),
+        ...[...exact.entries()].filter(([ref]) => !blocked.has(ref)).map(([, source]) => source),
+      ]);
+    };
+
     /** Every character the model emits passes through here — the one place
      * that can detect it's stuck in a degenerate repetition loop instead of
      * making real progress, regardless of whether that garbage would later
@@ -1470,6 +1546,12 @@ export async function streamCopilotTurn(options: {
       try { callbacks.onQuotaObservation?.(summary.quotaObservation()); } catch { /* telemetry must not change turn outcome */ }
       debug(scope, `turn summary: ${summary.line()}`, () => summary.toJSON());
       cleanup(early);
+      // Tool-stop can occur synchronously during a text callback, before the
+      // same frame's source metadata is retained. Never publish a partial
+      // citation set; normal completion claims settlement and cleans up first.
+      if (!early) {
+        try { publishSourceSnapshot(); } catch { /* Optional source observer must not interrupt teardown. */ }
+      }
       callbacks.onDone?.();
       resolve();
     };
@@ -1788,7 +1870,10 @@ export async function streamCopilotTurn(options: {
               const known = knownMessageText.get(currentMessageId) ?? "";
               knownMessageText.set(currentMessageId, known + text);
               totalEmittedChars += text.length;
-              if (text) emit(text);
+              if (text) {
+                clearMessageSources(currentMessageId);
+                emit(text);
+              }
               return;
             }
 
@@ -1801,6 +1886,8 @@ export async function streamCopilotTurn(options: {
                 id !== NO_MESSAGE_ID && knownMessageText.has(NO_MESSAGE_ID)) {
               knownMessageText.set(id, knownMessageText.get(NO_MESSAGE_ID)!);
               knownMessageText.delete(NO_MESSAGE_ID);
+              // The provisional anonymous delta has no identified source snapshot.
+              clearMessageSources(NO_MESSAGE_ID);
             }
             sawMessageSnapshot = true;
             currentMessageId = id;
@@ -1906,7 +1993,15 @@ export async function streamCopilotTurn(options: {
           },
           respondPing: () => send(JSON.stringify({ type: 6 }) + RS, "SignalR ping reply"),
           onSources: (sources) => callbacks.onSources?.(sources),
-          onSourceSnapshot: (text, sources) => callbacks.onSourceSnapshot?.(text, sources),
+          onSourceSnapshot: (text, sources, messageId) => {
+            if (settled || !callbacks.onSourceSnapshot) return;
+            if (!callbacks.onTextSnapshot) {
+              callbacks.onSourceSnapshot(text, sources);
+              return;
+            }
+            const id = messageId ?? NO_MESSAGE_ID;
+            retainMessageSources(id, text, sources);
+          },
           observe: (payload) => summary.observe(payload),
           onProgress: (message) => {
             const detail = remoteWorkOf(message);
@@ -1957,7 +2052,7 @@ interface FrameHandlers {
   ) => void;
   respondPing: () => void;
   onSources: (sources: readonly WebSource[]) => void;
-  onSourceSnapshot: (text: string, sources: readonly WebSource[]) => void;
+  onSourceSnapshot: (text: string, sources: readonly WebSource[], messageId?: string) => void;
   /** Every payload, for the turn's summary (scores, metering, result). */
   observe: (payload: Record<string, unknown>) => void;
   /** A bot `Progress` message (its own sandbox work shows up here). */
@@ -2162,7 +2257,7 @@ function consumeBotMessage(
     const messageId = typeof msg.messageId === "string" ? msg.messageId : undefined;
     if (msg.contentOrigin === "BotConnection" && msg.text) h.onCannedReply(msg.text, messageId, h.emitText);
     else h.emitText(msg.text, false, messageId);
-    h.onSourceSnapshot(msg.text, sources);
+    h.onSourceSnapshot(msg.text, sources, messageId);
     return "text";
   }
   return "skip";

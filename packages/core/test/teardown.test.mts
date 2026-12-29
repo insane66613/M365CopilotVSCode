@@ -2040,14 +2040,109 @@ async function testNativeCitationSnapshots() {
       callbacks:{onText:()=>{},onTextSnapshot:()=>{},onSourceSnapshot:(answer,sources)=>snapshots.push({answer,sources})},
       onTurnHandle:h=>{handle=h;}
     }),5000,"citation snapshot turn");
-    assert.deepEqual(snapshots,[
-      {answer:text,sources:[{citationId:"turn2search34",url:"https://example.org/old",title:"Official"}]},
-      {answer:text,sources:[{citationId:"turn2search34",url:"https://example.org/final",title:"Official"}]},
-      {answer:text,sources:[]},
-    ]);
+    assert.deepEqual(snapshots,[{answer:text,sources:[]}],
+      "only the final exact assembled snapshot is published; explicit empty revokes earlier metadata");
     assert.ok(handle);
     await within(handle.teardown,5000,"citation snapshot teardown");
   }finally{server.close();}
+}
+async function testAssembledCitationSnapshots() {
+  const markerA = "\ue200cite\ue202turn1search1\ue201";
+  const markerB = "\ue200cite\ue202turn1view2\ue201";
+  const ref = (id:string,url:string) => ({citationRefId:id,targetLink:url,isCitedInResponse:true});
+  const msg = (messageId:string,text:string,references:Record<string,unknown> = {}) =>
+    ({messages:[{author:"bot",messageId,text,references}]});
+  const preface = "I will check the sources. ";
+  const first = "First " + markerA;
+  const second = " Second " + markerB;
+  const sourceA = {citationId:"turn1search1",url:"https://example.org/a",title:"https://example.org/a"};
+  const sourceB = {citationId:"turn1view2",url:"https://example.org/b",title:"https://example.org/b"};
+  const initial = [msg("preface",preface),msg("first",first,{one:ref(sourceA.citationId,sourceA.url)}),
+    msg("second",second,{two:ref(sourceB.citationId,sourceB.url)})];
+  const run = async (frames: Record<string,unknown>[], expected:string, sources:readonly unknown[]) => {
+    const server = await startMockServer({reply:"end-of-request",stop:"ack",snapshotFrames:frames});
+    let latest = "";
+    let done = false;
+    const snapshots:{answer:string;sources:readonly unknown[]}[] = [];
+    let handle:CopilotTurnHandle|undefined;
+    try {
+      await within(streamCopilotTurnWithRetry({
+        profile:makeProfile(server.port),endpointBase:mockBase(server.port),prompt:"PROMPT",tone:null,
+        mode:"web",signal:new AbortController().signal,
+        callbacks:{onText:()=>{},onTextSnapshot:answer=>{latest=answer;},
+          onSourceSnapshot:(answer,sources)=>{
+            assert.equal(answer,latest,"source metadata follows authoritative text");
+            assert.equal(done,false,"publish before completion");
+            snapshots.push({answer,sources});
+          },onDone:()=>{done=true;}},
+        onTurnHandle:h=>{handle=h;},
+      }),5000,"assembled citations");
+      assert.equal(latest,expected);
+      assert.equal(done,true);
+      assert.deepEqual(snapshots,[{answer:expected,sources}]);
+      assert.ok(handle);
+      await within(handle.teardown,5000,"assembled citation teardown");
+    } finally { server.close(); }
+  };
+  const base = preface+first+second;
+  await run(initial,base,[sourceA,sourceB]);
+  await run([...initial,{writeAtCursor:" update"}],base+" update",[sourceA]);
+  await run([...initial,msg("first","Corrected")],preface+"Corrected"+second,[sourceB]);
+  await run([...initial,msg("third"," "+markerB)],base+" "+markerB,[sourceA]);
+  await run([...initial,msg("third"," "+markerB,{three:ref(sourceB.citationId,sourceB.url)})],
+    base+" "+markerB,[sourceA,sourceB]);
+  await run([...initial,msg("third"," "+markerB,{three:ref(sourceB.citationId,"https://example.org/conflict")})],
+    base+" "+markerB,[sourceA]);
+  // A marker split across message boundaries cannot borrow a valid local ID.
+  const split = markerB.slice(0,10);
+  await run([...initial,msg("third",split),msg("fourth",markerB.slice(10))],base+markerB,[sourceA]);
+  // Unused metadata must not resolve a marker in a different segment.
+  await run([...initial,msg("first",first,{unused:ref(sourceB.citationId,sourceB.url),one:ref(sourceA.citationId,sourceA.url)}),
+    msg("second",second)],base,[sourceA]);
+  const overflow = Array.from({length:5}, (_,i) => msg("overflow"+i,"",Object.fromEntries(
+    Array.from({length:512}, (_,j) => [String(j),ref("turn3search"+(i*512+j),"https://example.org/"+i+"/"+j)]))));
+  await run([...initial,...overflow],base,[]);
+  const controller = new AbortController();
+  const stopping = await startMockServer({reply:"partial",stop:"ack",snapshotFrames:[
+    msg("first",first,{one:ref(sourceA.citationId,sourceA.url)}),
+  ]});
+  const observed:unknown[] = [];
+  let failedHandle:CopilotTurnHandle|undefined;
+  try {
+    await assert.rejects(within(streamCopilotTurnWithRetry({
+      profile:makeProfile(stopping.port),endpointBase:mockBase(stopping.port),prompt:"PROMPT",tone:null,
+      mode:"web",signal:controller.signal,
+      callbacks:{onText:()=>{},onTextSnapshot:()=>{controller.abort();},
+        onSourceSnapshot:(answer,sources)=>observed.push({answer,sources})},
+      onTurnHandle:h=>{failedHandle=h;},
+    }),5000,"cancel citation turn"));
+    assert.deepEqual(observed,[],"cancelled attempts cannot publish source mappings");
+    assert.ok(failedHandle);
+    await within(failedHandle.teardown,5000,"cancel citation teardown");
+  } finally { stopping.close(); }
+  for (const early of [false,true]) {
+    const stop = new AbortController();
+    const terminal = await startMockServer({reply:early?"partial":"end-of-request",stop:"ack",snapshotFrames:[
+      msg("first",first,{one:ref(sourceA.citationId,sourceA.url)}),
+    ]});
+    let publications=0;
+    let done=0;
+    let handle:CopilotTurnHandle|undefined;
+    try {
+      await within(streamCopilotTurnWithRetry({
+        profile:makeProfile(terminal.port),endpointBase:mockBase(terminal.port),prompt:"PROMPT",tone:null,
+        mode:"web",signal:new AbortController().signal,stopSignal:stop.signal,
+        callbacks:{onText:()=>{},onTextSnapshot:()=>{if(early) stop.abort();},
+          onSourceSnapshot:()=>{publications++; throw new Error("observer failure");},
+          onDone:()=>{done++;}},
+        onTurnHandle:h=>{handle=h;},
+      }),5000,"terminal source callback");
+      assert.equal(publications,early?0:1,"early stop suppresses partial citation publication");
+      assert.equal(done,1,"source observer cannot interrupt native settlement");
+      assert.ok(handle);
+      await within(handle.teardown,5000,"terminal source callback teardown");
+    } finally { terminal.close(); }
+  }
 }
 async function testLegacyCrossMessageDuplicate() {
   const msg = (messageId:string,text:string) => ({author:"bot",messageId,text});
@@ -2147,6 +2242,7 @@ const tests: Array<[string, () => Promise<void>]> = [
   ["legacy cross-message repeated content is deduplicated",testLegacyCrossMessageDuplicate],
   ["authoritative snapshots replace edits and preserve separate messages",testAuthoritativeSnapshots],
   ["native citation metadata is bound to each exact text snapshot including empty",testNativeCitationSnapshots],
+  ["assembled citation snapshots retain only current per-message sources",testAssembledCitationSnapshots],
   ["Nested tool schemas and quoted JSON array arguments", testStructuredToolCatalog],
   ["Disengaged requires exact empty completion, preserves error, and never retries", testDisengagedCompletion],
   ["InternalError requires exact completion and never retries", testInternalErrorCompletion],
