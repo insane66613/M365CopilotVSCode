@@ -2332,7 +2332,7 @@ async function testToolLoopShortensRefusedPrompt() {
   // Lo que no se arregla acortando sigue siendo un error.
   const always = await runLoopCapturing({ resultChars: 10, maxSteps: 2, refuse: () => true });
   assert.equal(always.result.ok, false);
-  assert.equal(always.prompts.length, 2, "un solo reintento del cliente, ninguno por tamaño");
+  assert.equal(always.prompts.length, 1, "an accepted InternalError must not replay the same prompt");
   console.log("  ✓ si el servicio rechaza un mensaje largo, el bucle sigue con mensajes cortos");
 }
 
