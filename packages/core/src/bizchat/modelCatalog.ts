@@ -5,8 +5,8 @@
  *  - account:  the account's own model menu — what the web app's model picker
  *              offers it, from `GET /m365Copilot/getgptlist` (fetchModelMenu in
  *              client.ts, read by {@link parseModelMenu});
- *  - builtin:  the ones shipped with this version, offered only until the
- *              account's menu has been loaded once;
+ *  - builtin:  shipped fallback choices retained even when absent from the
+ *              account menu; their presence is not proof of account entitlement;
  *  - custom:   tones the user typed in `m365copilot.models.custom`.
  *
  * Kept free of the `vscode` import so the merge rules can be tested directly.
@@ -427,8 +427,8 @@ export interface ModelSources {
 const BUILTIN_BY_TONE = new Map(BUILTIN_MODELS.slice(1).map((model) => [model.tone!, model]));
 
 /**
- * The picker's list: Auto first, then the account's menu (the built-ins until
- * it has been loaded), then the custom ones — one model per tone. Names:
+ * The picker's list: Auto first, then the account's observed menu, then any
+ * absent shipped fallback tones and custom ones — one model per tone. Names:
  * custom over the menu over built-in. Descriptions: custom over built-in
  * (translated) over the menu's. A built-in tone keeps its built-in id.
  */

@@ -6673,18 +6673,18 @@ function testModelCatalog() {
   assert.equal(byTone.get("Claude_Sonnet@paid")?.id, "m365-copilot-tone-claude-sonnet-paid");
   assert.equal(byTone.get("Claude_Sonnet@paid")?.name, "M365 Copilot · Claude Sonnet 5.5");
   assert.equal(byTone.get("Claude_Opus")?.name, "M365 Copilot · Claude Opus 5.5");
-  // Built-ins the account does not offer are gone.
-  assert.equal(byTone.has("Gpt_5_5_Chat"), false);
-  assert.equal(byTone.has("Claude_Sonnet_Reasoning"), false);
+  // Absent built-ins remain shipped fallback choices, not account-observed entitlement.
+  assert.equal(byTone.get("Gpt_5_5_Chat")?.source, "builtin");
+  assert.equal(byTone.get("Claude_Sonnet_Reasoning")?.source, "builtin");
   // Custom: renames a model of the menu, or adds one.
   assert.equal(byTone.get("Gpt_5_6_Chat")?.name, "M365 Copilot · GPT 5.6 (mine)");
   assert.equal(byTone.get("Gpt_5_6_Chat")?.source, "account");
   assert.equal(byTone.get("Exp_Model")?.source, "custom");
   assert.equal(byTone.get("Exp_Model")?.name, "M365 Copilot · Exp Model");
-  // An account whose menu is just Auto offers just Auto.
+  // An empty account menu must not erase the shipped fallback catalog.
   assert.deepEqual(
-    mergeModels({ account: [], custom: [] }).map((model) => model.tone),
-    [null],
+    mergeModels({ account: [], custom: [] }).map(({ tone, source }) => ({ tone, source })),
+    BUILTIN_MODELS.map(({ tone, source }) => ({ tone, source })),
   );
   // Bounded, whatever the menu says.
   const flood = Array.from({ length: 80 }, (_, i) => ({ tone: `Model_${i}` }));
