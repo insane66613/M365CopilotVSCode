@@ -144,6 +144,9 @@ const MAX_TURN_MS = 5 * 60_000;
 export interface StreamCallbacks {
   /** Incremental assistant text. */
   onText: (delta: string) => void;
+  /** Opt-in authoritative turn text. Replacements include earlier messages in
+   * original order; when supplied, substitutes for append-only onText. */
+  onTextSnapshot?: (text: string) => void;
   /** Called once when the turn is fully complete. */
   onDone?: () => void;
   /** Web pages the answer cites (web turns, see {@link TurnMode}). */
@@ -1141,9 +1144,13 @@ export async function streamCopilotTurn(options: {
   const knownMessageText = new Map<string, string>();
   const NO_MESSAGE_ID = "__default__";
   let currentMessageId = NO_MESSAGE_ID;
+  let sawMessageSnapshot = false;
   let totalEmittedChars = 0;
+  // All text emitted so far, concatenated — used to detect when a new
+  // messageId carries text that was already shown under another id (#53).
+  let allEmittedText = "";
 
-  const repetitionGuard = new RunawayRepetitionGuard();
+  let repetitionGuard = new RunawayRepetitionGuard();
 
   const runTurn = (resolve: () => void, reject: (error: unknown) => void): void => {
     /**
@@ -1281,16 +1288,26 @@ export async function streamCopilotTurn(options: {
      * that can detect it's stuck in a degenerate repetition loop instead of
      * making real progress, regardless of whether that garbage would later
      * be recognized as prose or as part of a tool call. */
-    const emit = (text: string) => {
+    const emit = (text: string, revision = false) => {
       // The turn already ended (stopped early, or failed) while this frame
       // was being read: nothing more reaches the caller.
       if (settled) return;
-      if (repetitionGuard.push(text)) {
+      const snapshot = callbacks.onTextSnapshot
+        ? [...knownMessageText.values()].join("")
+        : undefined;
+      // A replacement is not an appended chunk; don't feed obsolete text
+      // twice into the degenerate repetition detector.
+      if (snapshot !== undefined && revision) repetitionGuard = new RunawayRepetitionGuard();
+      if (repetitionGuard.push(snapshot !== undefined && revision ? snapshot : text)) {
         fail(new CopilotClientError(t("client.error.repetition")));
         return;
       }
       firstTextAt ??= Date.now();
-      callbacks.onText(text);
+      if (snapshot !== undefined) callbacks.onTextSnapshot!(snapshot);
+      else {
+        allEmittedText += text;
+        callbacks.onText(text);
+      }
     };
 
     /** `early`: the caller ended the turn (stopSignal) — the server is told to stop. */
@@ -1627,15 +1644,32 @@ export async function streamCopilotTurn(options: {
             }
 
             const id = messageId ?? NO_MESSAGE_ID;
+            // Deltas can arrive before any message ID. The first identified
+            // snapshot binds that provisional message rather than appending a
+            // second copy. An actual anonymous full snapshot is not inferred
+            // to be the same message.
+            if (callbacks.onTextSnapshot && !sawMessageSnapshot &&
+                id !== NO_MESSAGE_ID && knownMessageText.has(NO_MESSAGE_ID)) {
+              knownMessageText.set(id, knownMessageText.get(NO_MESSAGE_ID)!);
+              knownMessageText.delete(NO_MESSAGE_ID);
+            }
+            sawMessageSnapshot = true;
             currentMessageId = id;
             const known = knownMessageText.get(id);
             if (known === undefined) {
               // First time we see THIS message: it's new (even if other
               // messages earlier in the turn already streamed via
               // deltas) — emit its text in full, not just a suffix.
+              // Guard: if the text was already emitted under a previous
+              // messageId (BizChat sometimes resends the same content
+              // with a different id), skip the duplicate portion (#53).
+              const duplicate =
+                !callbacks.onTextSnapshot && text && allEmittedText.length > 0 && allEmittedText.endsWith(text);
               knownMessageText.set(id, text);
-              totalEmittedChars += text.length;
-              if (text) emit(text);
+              if (!duplicate) {
+                totalEmittedChars += text.length;
+                if (text) emit(text);
+              }
               return;
             }
             if (text.startsWith(known)) {
@@ -1644,12 +1678,12 @@ export async function streamCopilotTurn(options: {
               totalEmittedChars += add.length;
               if (add) emit(add);
             } else {
-              // Rare: the snapshot doesn't extend what we've already
-              // shown for this message (edited/replaced mid-stream) —
-              // best effort, surface the new text as-is.
+              // An edit replaces this message, not the entire turn.
+              // Snapshot consumers can replace provisional content; legacy
+              // append-only clients retain their original behavior.
               knownMessageText.set(id, text);
               totalEmittedChars += text.length;
-              emit(text);
+              emit(text, true);
             }
           },
           // Round-11 C1: the server's final completion frame (a completion
@@ -1679,7 +1713,14 @@ export async function streamCopilotTurn(options: {
             rejected(new CopilotClientError(t("client.error.rejected") + serverSaid(reply)), reply);
           },
           onDisengaged: () => {
-            // The service ended the conversation itself: nothing to stop.
+            // A Disengaged StreamItem is a refusal, not a completion. The
+            // observed wire sequence is type 2 with the chat invocation ID,
+            // then an empty, correlated type 3 frame. Keep the socket alive
+            // for that terminal evidence just as for InternalError; never
+            // treat a refusal, foreign ID, timeout or bare close as teardown.
+            if (frame.type === 2 && frame.invocationId === invocationId && invocationSent && !stopSent) {
+              awaitingErrorEnd = true;
+            }
             serverEnded = true;
             log(t("log.disengaged"));
             fail(new CopilotDisengagedError());
@@ -1952,9 +1993,9 @@ function consumeBotMessage(
   // messageType and no user-facing prose — skip them.
   if (messageType !== undefined && messageType !== null) return "skip";
 
-  if (typeof msg.text === "string" && msg.text) {
+  if (typeof msg.text === "string" && (msg.text || typeof msg.messageId === "string")) {
     const messageId = typeof msg.messageId === "string" ? msg.messageId : undefined;
-    if (msg.contentOrigin === "BotConnection") h.onCannedReply(msg.text, messageId, h.emitText);
+    if (msg.contentOrigin === "BotConnection" && msg.text) h.onCannedReply(msg.text, messageId, h.emitText);
     else h.emitText(msg.text, false, messageId);
     return "text";
   }
@@ -2307,6 +2348,14 @@ export async function streamCopilotTurnWithRetry(
       if (delta) emittedAny = true;
       options.callbacks.onText(delta);
     },
+    ...(options.callbacks.onTextSnapshot ? {
+      onTextSnapshot: (text: string) => {
+        // Preserve the existing retry gate even though append-only onText
+        // is not called for an opted-in snapshot consumer.
+        if (text) emittedAny = true;
+        options.callbacks.onTextSnapshot!(text);
+      },
+    } : {}),
   };
 
   // The wrapper's own contract handle, created up front so the consumer's
@@ -2604,14 +2653,20 @@ export async function fetchModelMenu(options: {
   const { profile } = options;
   const base =
     options.endpointBase ?? testEndpointBase ?? `${DEFAULT_ENDPOINT_HOST}${DEFAULT_ENDPOINT_PATH}`;
-  const url = `${base.replace(/^ws/i, "http").replace(/\/Chathub\/?$/i, "")}/getgptlist?request=${encodeURIComponent("{}")}`;
-  const menuFor = async (scenario: string): Promise<ModelEntry[]> => {
+  const baseUrl = `${base.replace(/^ws/i, "http").replace(/\/Chathub\/?$/i, "")}/getgptlist`;
+  const menuFor = async (scenario: {
+    scenario: string;
+    licenseType?: string;
+  }): Promise<ModelEntry[]> => {
+    const params = new URLSearchParams({ request: "{}" });
+    if (scenario.licenseType) params.set("licenseType", scenario.licenseType);
+    const url = `${baseUrl}?${params.toString()}`;
     const startedAt = Date.now();
-    debug("models", `→ GET getgptlist (${scenario})`, () => ({ url }));
+    debug("models", `→ GET getgptlist (${scenario.scenario})`, () => ({ url }));
     const response = await fetch(url, {
       headers: {
         Authorization: `Bearer ${profile.accessToken}`,
-        "X-Scenario": scenario,
+        "X-Scenario": scenario.scenario,
         Origin: profile.origin,
         Referer: `${profile.origin.replace(/\/$/, "")}/`,
         "User-Agent": profile.userAgent,
@@ -2629,14 +2684,14 @@ export async function fetchModelMenu(options: {
       /* not JSON: reported below */
     }
     if (!menu) throw new CopilotClientError(`getgptlist: no model menu (${truncate(body, 200)})`);
-    debug("models", `model menu (${scenario}): ${menu.length} models`, menu);
+    debug("models", `model menu (${scenario.scenario}): ${menu.length} models`, menu);
     return menu;
   };
-  const included = scenarioFor(profile, false).scenario;
-  const paid = scenarioFor(profile, true).scenario;
+  const included = scenarioFor(profile, false);
+  const paid = scenarioFor(profile, true);
   const [includedMenu, paidMenu] = await Promise.all([
     menuFor(included),
-    paid === included
+    paid.scenario === included.scenario && paid.licenseType === included.licenseType
       ? null
       : menuFor(paid).catch((error: unknown) => {
           debug(

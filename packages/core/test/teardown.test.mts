@@ -116,6 +116,9 @@ import http from "node:http";
 import { WebSocketServer } from "ws";
 import assert from "node:assert/strict";
 import {
+  buildToolCatalog,
+  buildToolProtocolInstructions,
+  ToolCallDecoder,
   streamCopilotTurn,
   streamCopilotTurnWithRetry,
   CopilotClientError,
@@ -231,12 +234,14 @@ interface MockServer {
 function startMockServer(options: {
   reply: Reply;
   stop: StopBehavior;
+  snapshotFrames?: unknown[];
   failFirstConnection?: boolean;
   handshakeErrorFirstConnection?: boolean;
   transientErrorFirstConnection?: boolean;
   transientResultFirstConnection?: boolean;
   errorCompletion?: boolean;
   internalErrorEnd?: "matching" | "foreign" | "missing" | "error";
+  disengagedEnd?: "matching" | "foreign" | "missing" | "error" | "result" | "noid" | "foreign-marker";
   hangUploads?: boolean;
   stopErrorValue?: unknown;
   stopAckDelayMs?: number;
@@ -387,6 +392,25 @@ function startMockServer(options: {
             !transientResultThisOne
           ) {
             setTimeout(() => {
+              // The actual M365 wire trace: correlated StreamItem containing
+              // bot Disengaged, followed by an empty completion for that chat.
+              if (options.disengagedEnd) {
+                socket.send(JSON.stringify({
+                  type: 2,
+                  invocationId: options.disengagedEnd === "foreign-marker" ? "999" : frame.invocationId,
+                  item: { messages: [{ author: "bot", messageType: "Disengaged" }] },
+                }) + RS);
+                if (options.disengagedEnd === "missing") socket.close();
+                else setTimeout(() => socket.send(JSON.stringify({
+                  type: 3,
+                  ...(options.disengagedEnd === "noid" ? {} : {
+                    invocationId: options.disengagedEnd === "foreign" ? "999" : frame.invocationId,
+                  }),
+                  ...(options.disengagedEnd === "error" ? { error: null } : {}),
+                  ...(options.disengagedEnd === "result" ? { result: {} } : {}),
+                }) + RS), 15);
+                return;
+              }
               if (options.internalErrorEnd) {
                 socket.send(JSON.stringify({
                   type: 2, invocationId: frame.invocationId,
@@ -400,7 +424,11 @@ function startMockServer(options: {
                 }) + RS), 15);
                 return;
               }
-              socket.send(botUpdate([{ author: "bot", text: "Hola" }]));
+              if (options.snapshotFrames) {
+                for (const payload of options.snapshotFrames) {
+                  socket.send(JSON.stringify({type:1,target:"update",arguments:[payload]})+RS);
+                }
+              } else socket.send(botUpdate([{ author: "bot", text: "Hola" }]));
               if (options.errorCompletion) {
                 // The chat invocation completes WITH an error after the
                 // partial text: the client fails and closes locally, an
@@ -1880,7 +1908,113 @@ async function testInternalErrorCompletion() {
   }
 }
 
+async function testDisengagedCompletion() {
+  for (const end of ["matching", "foreign", "missing", "error", "result", "noid", "foreign-marker"] as const) {
+    let sent = 0;
+    const server = await startMockServer({
+      reply: "partial", stop: "ack", disengagedEnd: end,
+      onChatInvocation: () => { sent++; },
+    });
+    try {
+      let handle: CopilotTurnHandle | undefined;
+      const turn = streamCopilotTurnWithRetry({
+        profile: makeProfile(server.port), endpointBase: mockBase(server.port),
+        prompt: "synthetic disengagement test", tone: null,
+        signal: new AbortController().signal, retryDelayMs: 5,
+        callbacks: { onText: () => assert.fail("declined turn must not emit an answer") },
+        onTurnHandle: h => { handle = h; },
+      });
+      assert.ok(handle);
+      const closed = handle.teardown.then(() => true, () => false);
+      // The runner must preserve the real refusal; teardown is independent.
+      await assert.rejects(within(turn, 4000, "disengaged"), (e: unknown) =>
+        e instanceof Error && e.constructor.name === "CopilotDisengagedError");
+      assert.equal(await within(closed, 4000, "disengaged teardown"), end === "matching", end);
+      assert.equal(sent, 1, "never retry a disengaged invocation");
+      assert.equal(server.stops(), 0, "service has already declined the turn; no stop sent");
+    } finally {
+      await server.close();
+    }
+  }
+}
+async function testStructuredToolCatalog() {
+  const offered = [{
+    name: "tool_call",
+    description: "Invoke one local tool.",
+    inputSchema: {
+      type: "object", required: ["calls"],
+      properties: {
+        calls: { type: "array", description: "One or more independent invocations", items: {
+          type: "object", required: ["name", "arguments"],
+          properties: { name: { type: "string" }, arguments: { type: "object" } },
+        } },
+      },
+    },
+  }];
+  const catalog = buildToolCatalog(offered);
+  const instructions = buildToolProtocolInstructions(catalog);
+  assert.match(instructions, /calls:.*"name".*"arguments"/,
+    "complex template must include actual nested fields");
+  const expected = [{ name: "legal_health", arguments: {} }];
+  const json = JSON.stringify(expected);
+  for (const raw of ["calls: " + json, "calls: '" + json + "'", "calls: " + JSON.stringify(json)]) {
+    let decoded: Record<string, unknown> | undefined;
+    const decoder = new ToolCallDecoder(catalog.callable, () => {},
+      call => { decoded = call.input; }, catalog.fenced);
+    decoder.push("\x60\x60\x60tool_call\n" + raw + "\n\x60\x60\x60\n");
+    decoder.finish();
+    assert.deepEqual(decoded, { calls: expected }, raw);
+  }
+}
+async function testAuthoritativeSnapshots() {
+  const msg = (messageId:string, text:string) => ({author:"bot", messageId, text});
+  const server = await startMockServer({reply:"end-of-request",stop:"ack",snapshotFrames:[
+    {writeAtCursor:"Initial"},
+    {messages:[msg("first","Initial draft")]},
+    {writeAtCursor:" extra"},
+    {messages:[msg("first","Final citation [1]")]},
+    {messages:[msg("second"," repeated")]},
+    {messages:[msg("third"," repeated")]},
+    {messages:[msg("first","Final citation [2]")]},
+    {messages:[msg("third","")]},
+  ]});
+  let latest:string | undefined;
+  let legacy="";
+  let handle:CopilotTurnHandle|undefined;
+  try {
+    await within(streamCopilotTurnWithRetry({
+      profile:makeProfile(server.port), endpointBase:mockBase(server.port),prompt:"PROMPT",tone:null,
+      signal:new AbortController().signal,
+      callbacks:{onText:(delta)=>{legacy+=delta;},onTextSnapshot:(text:string)=>{latest=text;}},
+      onTurnHandle:h=>{handle=h;}
+    }),5000,"snapshot turn");
+    assert.equal(latest,"Final citation [2] repeated","authoritative replacements must not concatenate old snapshots");
+    assert.equal(legacy,"","snapshot consumer must not also receive append-only text");
+    assert.ok(handle);
+    await within(handle.teardown,5000,"snapshot teardown");
+  } finally {server.close();}
+}
+async function testLegacyCrossMessageDuplicate() {
+  const msg = (messageId:string,text:string) => ({author:"bot",messageId,text});
+  const server = await startMockServer({reply:"end-of-request",stop:"ack",snapshotFrames:[
+    {messages:[msg("first","hello world")]},
+    {messages:[msg("copy","hello world")]},
+    {messages:[msg("copy","hello world plus")]},
+  ]});
+  let legacy="";
+  try {
+    await within(streamCopilotTurnWithRetry({
+      profile:makeProfile(server.port),endpointBase:mockBase(server.port),prompt:"PROMPT",tone:null,
+      signal:new AbortController().signal,callbacks:{onText:(delta)=>{legacy+=delta;}},
+    }),5000,"legacy duplicate turn");
+    assert.equal(legacy,"hello world plus");
+  } finally {server.close();}
+}
 const tests: Array<[string, () => Promise<void>]> = [
+  ["legacy cross-message repeated content is deduplicated",testLegacyCrossMessageDuplicate],
+  ["authoritative snapshots replace edits and preserve separate messages",testAuthoritativeSnapshots],
+  ["Nested tool schemas and quoted JSON array arguments", testStructuredToolCatalog],
+  ["Disengaged requires exact empty completion, preserves error, and never retries", testDisengagedCompletion],
   ["InternalError requires exact completion and never retries", testInternalErrorCompletion],
   ["cancel -> stop-ack -> teardown resolves", testCancelStopAckResolvesTeardown],
   ["cancel -> no ack + open past grace -> teardown rejects", testCancelNoAckRejectsTeardown],
